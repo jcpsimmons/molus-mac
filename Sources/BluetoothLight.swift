@@ -18,23 +18,42 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     @Published private(set) var hasTemperature = false
     @Published var intensity = 0.0
     @Published var kelvin = 5000.0
-    var canApply: Bool { isConnected && hasReading && !isBusy }
+    @Published var hue = 0.0
+    @Published var saturation = 0.0
+    @Published var tint = 0.0
+    @Published var red = 0.0
+    @Published var green = 0.0
+    @Published var blue = 0.0
+    @Published private(set) var canRGB = false
+    @Published private(set) var canColor = false
+    @Published private(set) var canTint = false
+    @Published private(set) var powerEnabled: Bool?
+    @Published var panel: LightPanel = .white {
+        didSet { if oldValue != panel { refreshPanel() } }
+    }
+    @Published var selectedEffect = LightEffect.defaultEffect
+    @Published private(set) var isEffectRunning = false
+    var effectReady: Bool { isConnected && hasReading && powerEnabled != false }
+    var canApply: Bool {
+        effectReady && !isBusy && !isEffectRunning && panel != .effects
+            && (panel != .color || canColor) && (panel != .rgb || canRGB)
+    }
 
     private static let service = CBUUID(string: "FEE9")
     private static let writeUUID = CBUUID(string: "D44BC439-ABFD-45A2-B575-925416129600")
     private static let notifyUUID = CBUUID(string: "D44BC439-ABFD-45A2-B575-925416129601")
     private static let meshServices = [CBUUID(string: "1827"), CBUUID(string: "1828")]
 
-    private enum Operation {
-        case read(LightCommand)
-        case write(LightCommand, Int)
-
-        var command: LightCommand {
+    private enum TaskKind {
+        case initial, refresh, settings, dim, power(Bool), effectStart, effectFrame(Int), effectEnd(Double)
+        var probing: Bool {
             switch self {
-            case .read(let command), .write(let command, _): return command
+            case .initial, .refresh: return true
+            default: return false
             }
         }
     }
+    private enum EffectExit { case restore, dim, disconnect }
 
     private var central: CBCentralManager!
     private var candidates: [UUID: CBPeripheral] = [:]
@@ -46,15 +65,20 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private var scanTimeout: DispatchWorkItem?
     private var sequence: UInt16 = 0
     private var target: UInt16?
-    private var queue: [Operation] = []
-    private var active: Operation?
+    private var queue: [LampOperation] = []
+    private var active: LampOperation?
     private var ack = false
     private var reply: LightReply?
-    private var actualBrightness: Double?
-    private var actualTemperature: Int?
-    private var wantedBrightness: Int?
-    private var wantedTemperature: Int?
-    private var applying = false
+    private var unsent = Data()
+    private var actual = LampSnapshot()
+    private var change: LampChange?
+    private var task: TaskKind?
+    private var scheduledAdvance: DispatchWorkItem?
+    private var effectTick: DispatchWorkItem?
+    private var effectBaseline: Double?
+    private var effectBegan = Date()
+    private var effectExit: EffectExit?
+    private var quitHandler: (() -> Void)?
 
     override init() {
         super.init()
@@ -149,7 +173,15 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         central.connect(device)
     }
 
-    func disconnect() { finish("Disconnected.") }
+    func disconnect() {
+        if isEffectRunning { endEffect(.disconnect) }
+        else { finish("Disconnected.") }
+    }
+
+    func restoreBeforeQuit(_ completion: @escaping () -> Void) {
+        quitHandler = completion
+        endEffect(.restore)
+    }
 
     private func finish(_ message: String) {
         timeout?.cancel()
@@ -165,16 +197,23 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         active = nil
         queue = []
         reply = nil
-        applying = false
-        actualBrightness = nil
-        actualTemperature = nil
-        wantedBrightness = nil
-        wantedTemperature = nil
+        unsent = Data()
+        scheduledAdvance?.cancel()
+        scheduledAdvance = nil
+        clearEffect()
+        task = nil
+        actual = LampSnapshot()
+        change = nil
+        canColor = false
+        canRGB = false
+        canTint = false
+        powerEnabled = nil
         hasReading = false
         hasTemperature = false
         isConnected = false
         isBusy = false
         status = message
+        finishQuitIfNeeded()
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -192,7 +231,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peer === peripheral, peripheral.state == .disconnected else { return }
-        finish(applying ? "Connection lost before the requested change could be confirmed." : "The light disconnected. Scan to reconnect.")
+        finish(isEffectRunning ? "Connection lost. Reconnect to check the fixture’s brightness." : "The light disconnected. Reconnect to read its current settings.")
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -220,70 +259,183 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard peer === peripheral, characteristic === receiver else { return }
         guard error == nil, characteristic.isNotifying else { finish("Could not subscribe to the light’s replies."); return }
-        guard active == nil, !hasReading else { return }
-        status = "Reading model and current settings…"
-        queue = [.read(.info), .read(.deviceID), .read(.brightness), .read(.temperature)]
-        next()
+        guard task == nil, !hasReading else { return }
+        var probes = probeCommands(for: panel)
+        if panel == .white { probes += [.rgb, .hue, .saturation] }
+        begin(.initial, [.read(.info), .read(.deviceID)] + probes.map(LampOperation.read),
+              "Reading the light’s settings…")
     }
 
-    func dimToTen() {
-        guard canApply else { return }
-        if let actualTemperature { kelvin = Double(actualTemperature) }
-        intensity = 10
-        apply()
+    private func probeCommands(for panel: LightPanel) -> [LightCommand] {
+        switch panel {
+        case .white: return [.brightness, .temperature, .tint, .power, .mode]
+        case .color: return [.brightness, .hue, .saturation, .mode, .power]
+        case .rgb: return [.brightness, .rgb, .mode, .power]
+        case .effects: return [.brightness, .power]
+        }
+    }
+
+    func refreshPanel() {
+        guard isConnected, target != nil, task == nil, !isEffectRunning else { return }
+        begin(.refresh, probeCommands(for: panel).map(LampOperation.read), "Reading current settings…")
     }
 
     func apply() {
-        guard canApply, let baseline = actualBrightness else { return }
-        queue = []
-        wantedBrightness = nil
-        wantedTemperature = nil
-        if abs(intensity - baseline) > 0.001 {
-            let desired = Int(intensity.rounded())
-            wantedBrightness = desired
-            queue += [.write(.brightness, desired), .read(.brightness)]
+        guard canApply, task == nil else { return }
+        let color = LightRGB(red: Int(red.rounded()), green: Int(green.rounded()), blue: Int(blue.rounded()))
+        let draft = LampDraft(brightness: intensity, temperature: kelvin, hue: hue, saturation: saturation, tint: tint, rgb: color)
+        let plan = LampChange.settings(panel: panel, actual: actual, draft: draft)
+        guard !plan.operations.isEmpty else { status = "The controls already match the last reading."; return }
+        change = plan
+        begin(.settings, plan.operations, "Applying changes and checking the fixture’s reply…")
+    }
+
+    func dimToTen() {
+        guard isConnected, hasReading, powerEnabled != false else { return }
+        if isEffectRunning { endEffect(.dim); return }
+        guard task == nil else { return }
+        let plan = LampChange.brightness(10, actual: actual)
+        change = plan
+        begin(.dim, plan.operations, "Setting brightness to 10%…")
+    }
+
+    func togglePower() {
+        guard let current = powerEnabled, task == nil, !isEffectRunning else { return }
+        begin(.power(!current), [.write(.power, current ? 0 : 1), .read(.power)],
+              current ? "Putting the light in standby…" : "Waking the light…")
+    }
+
+    func startEffect() {
+        guard effectReady, task == nil, !isEffectRunning else { return }
+        isEffectRunning = true
+        begin(.effectStart, [.read(.brightness)], "Reading the effect’s starting brightness…")
+    }
+
+    func stopEffect() { endEffect(.restore) }
+
+    private func endEffect(_ action: EffectExit) {
+        guard isEffectRunning else { finishQuitIfNeeded(); return }
+        if effectExit != .disconnect || action == .disconnect { effectExit = action }
+        effectTick?.cancel()
+        effectTick = nil
+        if task == nil { restoreEffect() }
+    }
+
+    private func restoreEffect() {
+        guard let action = effectExit, let baseline = effectBaseline else { return }
+        let desired = action == .dim ? 10.0 : baseline
+        begin(.effectEnd(desired), [.preciseBrightness(desired), .read(.brightness)],
+              action == .dim ? "Stopping the effect at 10%…" : "Restoring the starting brightness…")
+    }
+
+    private func scheduleEffectFrame() {
+        guard isEffectRunning else { return }
+        if effectExit != nil { restoreEffect(); return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.task == nil, let level = self.effectBaseline else { return }
+            let next = self.selectedEffect.brightness(at: Date().timeIntervalSince(self.effectBegan), ceiling: Int(level))
+            if let current = self.actual.brightness, abs(current - Double(next)) < 0.05 {
+                self.scheduleEffectFrame()
+            } else {
+                self.begin(.effectFrame(next), [.write(.brightness, next), .read(.brightness)], self.selectedEffect.rawValue + " is running.")
+            }
         }
-        if let temperature = actualTemperature, Int(kelvin.rounded()) != temperature {
-            let desired = Int(kelvin.rounded())
-            wantedTemperature = desired
-            queue += [.write(.temperature, desired), .read(.temperature)]
-        }
-        guard !queue.isEmpty else { status = "The controls already match the last reading."; return }
-        applying = true
-        isBusy = true
-        status = "Applying changes and reading them back…"
+        effectTick = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
+    }
+
+    private func clearEffect() {
+        effectTick?.cancel()
+        effectTick = nil
+        effectExit = nil
+        effectBaseline = nil
+        isEffectRunning = false
+    }
+
+    private func finishQuitIfNeeded() {
+        guard let callback = quitHandler else { return }
+        quitHandler = nil
+        DispatchQueue.main.async(execute: callback)
+    }
+
+    private func begin(_ kind: TaskKind, _ operations: [LampOperation], _ message: String) {
+        task = kind
+        queue = operations
+        if case .effectFrame = kind { isBusy = false } else { isBusy = true }
+        status = message
         next()
     }
 
     private func next() {
         timeout?.cancel()
-        guard !queue.isEmpty else { completed(); return }
+        guard let task else { return }
+        guard !queue.isEmpty else { completed(task); return }
         guard let peer, let writer else { finish("Connection lost."); return }
         let operation = queue.removeFirst()
         active = operation
         sequence &+= 1
         ack = false
         reply = nil
-        let data: Data
-        switch operation {
-        case .read(let command):
+        let data: Data?
+        if case .read(let command) = operation {
             data = LightProtocol.query(command, sequence: sequence, deviceID: target ?? 0)
-        case .write(let command, let value):
-            guard let target, let packet = LightProtocol.set(command, value: value, sequence: sequence, deviceID: target) else {
-                finish("The requested setting is outside the supported range.")
-                return
+        } else if let target {
+            switch operation {
+            case .write(let command, let value):
+                data = LightProtocol.set(command, value: value, sequence: sequence, deviceID: target)
+            case .preciseBrightness(let value):
+                data = LightProtocol.setBrightness(value, sequence: sequence, deviceID: target)
+            case .mode(let mode, let brightness):
+                data = LightProtocol.setMode(mode, brightness: brightness, sequence: sequence, deviceID: target)
+            case .rgb(let value):
+                data = LightProtocol.setRGB(value, sequence: sequence, deviceID: target)
+            case .read: return
             }
-            data = packet
-        }
-        armTimeout(applying ? "The light did not confirm the requested change. Reconnect to read its settings." : "This light did not return compatible setting data.")
-        peer.writeValue(data, for: writer, type: .withResponse)
+        } else { data = nil }
+        guard let data else { finish("The requested setting is outside the supported range."); return }
+        let optional = task.probing && isOptional(operation.command)
+        armTimeout("The light did not confirm the request. Reconnect to read its current settings.", seconds: optional ? 1.8 : 4)
+        unsent = data
+        writeNextChunk(to: peer, characteristic: writer)
     }
 
-    private func armTimeout(_ message: String, seconds: Double = 4) {
+    private func writeNextChunk(to peripheral: CBPeripheral, characteristic: CBCharacteristic) {
+        let withResponse = peripheral.maximumWriteValueLength(for: .withResponse)
+        let singlePacket = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        let limit = singlePacket > 0 ? min(withResponse, singlePacket) : withResponse
+        guard limit > 0 else { finish("The light did not report a usable Bluetooth packet size."); return }
+        let count = min(unsent.count, limit)
+        let chunk = Data(unsent.prefix(count))
+        unsent.removeFirst(count)
+        peripheral.writeValue(chunk, for: characteristic, type: .withResponse)
+    }
+
+    private func isOptional(_ command: LightCommand) -> Bool {
+        switch command {
+        case .temperature, .hue, .saturation, .rgb, .mode, .tint, .power: return true
+        default: return false
+        }
+    }
+
+    private func forget(_ command: LightCommand) {
+        switch command {
+        case .temperature: actual.temperature = nil
+        case .hue: actual.hue = nil
+        case .rgb: actual.rgb = nil
+        case .saturation: actual.saturation = nil
+        case .mode: actual.mode = nil
+        case .tint: actual.tint = nil
+        case .power: actual.power = nil
+        default: break
+        }
+    }
+
+    private func armTimeout(_ message: String, seconds: Double = 6) {
         timeout?.cancel()
         let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if !self.applying, case .read(.temperature) = self.active, self.ack, self.actualBrightness != nil {
+            if self.task?.probing == true, self.ack, case .read(let command) = self.active, self.isOptional(command) {
+                self.forget(command)
                 self.active = nil
                 self.next()
             } else {
@@ -297,6 +449,10 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         guard peer === peripheral, characteristic === writer, active != nil else { return }
         if let error { finish("Bluetooth write failed. " + error.localizedDescription); return }
+        if !unsent.isEmpty {
+            writeNextChunk(to: peripheral, characteristic: characteristic)
+            return
+        }
         ack = true
         advanceIfReady()
     }
@@ -315,53 +471,99 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     private func advanceIfReady() {
         guard ack, let operation = active else { return }
+        var delay = 0.13
         if case .read = operation {
-            guard let reply else { return }
-            switch reply.value {
-            case .model(let model):
-                let id = model.uppercased().filter { $0.isLetter || $0.isNumber }
-                guard ["PLX110", "X100RGB", "MOLUSX100RGB", "ZHIYUNMOLUSX100RGB"].contains(id) else {
-                    finish("The selected light reports model “" + model + "”. This app requires an X100 RGB (PLX110).")
-                    return
-                }
-            case .deviceID(let id): target = id
-            case .brightness(let value):
-                actualBrightness = value
-                intensity = value
-                if let goal = wantedBrightness, abs(Double(goal) - value) > 0.05 {
-                    queue = []
-                    wantedTemperature = nil
-                }
-            case .temperature(let value):
-                actualTemperature = value
-                kelvin = Double(value)
-            }
+            guard let reply, record(reply.value) else { return }
+            delay = 0.025
         }
+        if case .mode(let mode, _) = operation { actual.lastRequestedMode = mode }
+        timeout?.cancel()
         active = nil
-        next()
+        let work = DispatchWorkItem { [weak self] in self?.next() }
+        scheduledAdvance = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func completed() {
-        active = nil
-        isBusy = false
-        hasReading = actualBrightness != nil
-        hasTemperature = actualTemperature != nil
-        defer {
-            applying = false
-            wantedBrightness = nil
-            wantedTemperature = nil
-        }
-        if applying {
-            if let goal = wantedBrightness, let actual = actualBrightness, abs(Double(goal) - actual) > 0.05 {
-                if let actualTemperature { kelvin = Double(actualTemperature) }
-                status = "Requested \(goal)%. The light reports \(actual.formatted())%."
-            } else if let goal = wantedTemperature, let actual = actualTemperature, goal != actual {
-                status = "Requested \(goal) K. The light reports \(actual) K."
-            } else {
-                status = "Applied and confirmed by the light."
+    private func record(_ value: LightValue) -> Bool {
+        switch value {
+        case .model(let name):
+            let id = name.uppercased().filter { $0.isLetter || $0.isNumber }
+            guard ["PLX110", "X100RGB", "MOLUSX100RGB", "ZHIYUNMOLUSX100RGB"].contains(id) else {
+                finish("The selected light reports model “" + name + "”. This app requires an X100 RGB (PLX110).")
+                return false
             }
-        } else {
-            status = hasTemperature ? "Current settings read from the light." : "Brightness read from the light. White temperature is unavailable."
+        case .deviceID(let id): target = id
+        case .brightness(let value): actual.brightness = value
+        case .temperature(let value): actual.temperature = value
+        case .tint(let value): actual.tint = value
+        case .hue(let value): actual.hue = value
+        case .rgb(let value): actual.rgb = value
+        case .saturation(let value): actual.saturation = value
+        case .mode(let value, _): actual.mode = value
+        case .power(let value): actual.power = value
+        }
+        return true
+    }
+
+    private func showReadings() {
+        if let value = actual.brightness { intensity = value }
+        if let value = actual.temperature { kelvin = Double(value) }
+        if let value = actual.hue { hue = value }
+        if let value = actual.saturation { saturation = value }
+        if let value = actual.tint { tint = Double(value) }
+        if let color = actual.rgb {
+            red = Double(color.red)
+            green = Double(color.green)
+            blue = Double(color.blue)
+        }
+        hasReading = actual.brightness != nil
+        hasTemperature = actual.temperature != nil
+        canColor = actual.hue != nil && actual.saturation != nil
+        canRGB = actual.rgb != nil
+        canTint = actual.tint != nil
+        powerEnabled = actual.power
+    }
+
+    private func completed(_ completedTask: TaskKind) {
+        active = nil
+        task = nil
+        isBusy = false
+        showReadings()
+        switch completedTask {
+        case .initial, .refresh:
+            if panel == .color && !canColor { status = "The light did not report hue and saturation." }
+            else if panel == .rgb && !canRGB { status = "This firmware did not return compatible RGB channels. Try the HSI tab." }
+            else { status = "Current settings read from the light." }
+        case .settings, .dim:
+            let confirmed = change?.matches(actual) == true
+            let selectedMode = change?.operations.contains { if case .mode = $0 { return true }; return false } == true
+            change = nil
+            if !confirmed { status = "The fixture reported different settings. Its readings are shown." }
+            else if selectedMode && actual.mode == nil { status = "Channel values confirmed. This fixture did not report its active mode." }
+            else { status = "Applied and confirmed by the light." }
+        case .power(let expected):
+            status = actual.power == expected ? (expected ? "The light is awake." : "Standby confirmed.") : "The light reported a different power state."
+            if expected && actual.power == true { refreshPanel() }
+        case .effectStart:
+            guard let baseline = actual.brightness else { clearEffect(); finishQuitIfNeeded(); return }
+            effectBaseline = baseline
+            effectBegan = Date()
+            status = selectedEffect.rawValue + " is running."
+            scheduleEffectFrame()
+        case .effectFrame(let expected):
+            if let value = actual.brightness, abs(value - Double(expected)) < 0.05 {
+                scheduleEffectFrame()
+            } else {
+                if effectExit == nil { effectExit = .restore }
+                restoreEffect()
+            }
+        case .effectEnd(let expected):
+            let action = effectExit
+            let confirmed = actual.brightness.map { abs($0 - expected) < 0.05 } ?? false
+            clearEffect()
+            status = confirmed ? "Effect stopped at " + expected.formatted() + "%." : "Effect stopped. The light reported a different brightness."
+            if action == .disconnect { finish(status + " Disconnected.") }
+            else { finishQuitIfNeeded() }
         }
     }
 }

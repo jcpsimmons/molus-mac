@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+mkdir -p build
+check() {
+    local name="$1"
+    shift
+    xcrun swiftc -module-cache-path build/ModuleCache "$@" -o "build/$name"
+    "build/$name"
+}
+check protocol-tests Sources/LightProtocol.swift Tests/ProtocolTests.swift
+check plan-tests Sources/LightProtocol.swift Sources/LightPlan.swift Tests/LightPlanTests.swift
+check effect-tests Sources/LightEffects.swift Tests/EffectTests.swift

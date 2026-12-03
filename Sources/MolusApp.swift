@@ -2,6 +2,14 @@ import AppKit
 import SwiftUI
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var light: BluetoothLight?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let light, light.isEffectRunning else { return .terminateNow }
+        light.restoreBeforeQuit { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
@@ -15,6 +23,7 @@ struct MolusApp: App {
     var body: some Scene {
         Window("MOLUS Remote", id: "remote") {
             StudioView(light: light)
+                .onAppear { delegate.light = light }
         }
         .windowResizability(.contentSize)
     }

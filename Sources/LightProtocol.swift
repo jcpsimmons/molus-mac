@@ -2,13 +2,45 @@ import Foundation
 
 // ZHIYUN light commands. Wire format and reference captures:
 // https://github.com/aaditagrawal/zhiyun-light-control/blob/main/docs/api-contract.md
+// Color command layouts and mode values: https://github.com/dasmart/VegaBar/blob/main/PROTOCOL.md
 enum LightCommand: UInt16 {
-    case brightness = 0x1001, temperature = 0x1002
+    case brightness = 0x1001, temperature = 0x1002, rgb = 0x1003
+    case hue = 0x1004, saturation = 0x1005, tint = 0x1006, power = 0x1008, mode = 0x100b
     case info = 0x2003, deviceID = 0x2005
+
+    // Functional reads reserve the same value field as their corresponding writes.
+    fileprivate var fieldSize: Int? {
+        switch self {
+        case .info, .deviceID: return nil
+        case .brightness, .hue, .saturation: return 4
+        case .temperature: return 2
+        case .rgb: return 6
+        case .tint, .power: return 1
+        case .mode: return 5
+        }
+    }
+}
+
+enum LightMode: UInt8 {
+    case cct = 1, rgb = 2, hsi = 3
+}
+
+// Three little-endian 16-bit fields with 8-bit channel values were documented on the
+// FIVERAY M20C. https://github.com/kochaika/m20c-ble-api#examples
+struct LightRGB: Equatable {
+    let red: Int
+    let green: Int
+    let blue: Int
+
+    var isValid: Bool {
+        (0...255).contains(red) && (0...255).contains(green) && (0...255).contains(blue)
+    }
 }
 
 enum LightValue: Equatable {
     case model(String), deviceID(UInt16), brightness(Double), temperature(Int)
+    case hue(Double), saturation(Double), tint(Int), mode(LightMode, Double), power(Bool)
+    case rgb(LightRGB)
 }
 
 struct LightReply {
@@ -21,13 +53,16 @@ struct LightReply {
 enum LightProtocol {
     static let brightnessRange = 0...100
     static let temperatureRange = 2500...10000
+    static let hueRange = 0...360
+    static let saturationRange = 0...100
+    static let tintRange = -10...10
 
     static func query(_ command: LightCommand, sequence: UInt16, deviceID: UInt16 = 0) -> Data {
         let payload: [UInt8]
-        switch command {
-        case .info, .deviceID: payload = []
-        case .brightness: payload = littleEndianBytes(deviceID) + [0, 0, 0, 0, 0]
-        case .temperature: payload = littleEndianBytes(deviceID) + [0, 0, 0]
+        if let fieldSize = command.fieldSize {
+            payload = littleEndianBytes(deviceID) + Array(repeating: 0, count: 1 + fieldSize)
+        } else {
+            payload = []
         }
         return request(command, sequence: sequence, payload: payload)
     }
@@ -35,14 +70,39 @@ enum LightProtocol {
     static func set(_ command: LightCommand, value: Int, sequence: UInt16, deviceID: UInt16) -> Data? {
         let encoded: [UInt8]
         switch command {
-        case .brightness where brightnessRange.contains(value):
+        case .brightness:
+            return setBrightness(Double(value), sequence: sequence, deviceID: deviceID)
+        case .hue where hueRange.contains(value),
+             .saturation where saturationRange.contains(value):
             encoded = littleEndianBytes(Float(value).bitPattern)
         case .temperature where temperatureRange.contains(value) && value.isMultiple(of: 100):
             encoded = littleEndianBytes(UInt16(value))
+        case .tint where tintRange.contains(value):
+            encoded = [UInt8(bitPattern: Int8(value))]
+        case .power where (0...1).contains(value):
+            encoded = [UInt8(value)]
         default:
             return nil
         }
         return request(command, sequence: sequence, payload: littleEndianBytes(deviceID) + [1] + encoded)
+    }
+
+    static func setBrightness(_ value: Double, sequence: UInt16, deviceID: UInt16) -> Data? {
+        guard value.isFinite, (0...100).contains(value) else { return nil }
+        let encoded = littleEndianBytes(Float(value).bitPattern)
+        return request(.brightness, sequence: sequence, payload: littleEndianBytes(deviceID) + [1] + encoded)
+    }
+
+    static func setRGB(_ color: LightRGB, sequence: UInt16, deviceID: UInt16) -> Data? {
+        guard color.isValid else { return nil }
+        let channels = [color.red, color.green, color.blue].flatMap { littleEndianBytes(UInt16($0)) }
+        return request(.rgb, sequence: sequence, payload: littleEndianBytes(deviceID) + [1] + channels)
+    }
+
+    static func setMode(_ mode: LightMode, brightness: Double, sequence: UInt16, deviceID: UInt16) -> Data? {
+        guard brightness.isFinite, (0...100).contains(brightness) else { return nil }
+        let encoded = littleEndianBytes(Float(brightness).bitPattern) + [mode.rawValue]
+        return request(.mode, sequence: sequence, payload: littleEndianBytes(deviceID) + [1] + encoded)
     }
 
     private static func request(_ command: LightCommand, sequence: UInt16, payload: [UInt8]) -> Data {
@@ -98,6 +158,13 @@ struct LightReplyParser {
         UInt16(buffer[i]) | UInt16(buffer[i + 1]) << 8
     }
 
+    private func float(at i: Int, within range: ClosedRange<Int>) -> Double? {
+        let bits = UInt32(word(at: i)) | UInt32(word(at: i + 2)) << 16
+        let value = Double(Float(bitPattern: bits))
+        guard value.isFinite, value >= Double(range.lowerBound), value <= Double(range.upperBound) else { return nil }
+        return value
+    }
+
     private func decode(body: Int, end: Int) -> LightReply? {
         guard buffer[body] == 1, buffer[body + 1] == 0,
               let command = LightCommand(rawValue: word(at: body + 4)) else { return nil }
@@ -105,6 +172,10 @@ struct LightReplyParser {
         let size = end - payload
         let value: LightValue
         var target: UInt16?
+        if let fieldSize = command.fieldSize {
+            guard size == 3 + fieldSize, buffer[payload + 2] == 0 else { return nil }
+            target = word(at: payload)
+        }
         switch command {
         case .info:
             // The first field is the unit's serial number. Expose only its model identifier.
@@ -118,18 +189,36 @@ struct LightReplyParser {
             guard size == 2 else { return nil }
             value = .deviceID(word(at: payload))
         case .brightness:
-            guard size == 7, buffer[payload + 2] == 0 else { return nil }
-            let bits = UInt32(word(at: payload + 3)) | UInt32(word(at: payload + 5)) << 16
-            let percent = Double(Float(bitPattern: bits))
-            guard percent.isFinite, (0...100).contains(percent) else { return nil }
-            target = word(at: payload)
+            guard let percent = float(at: payload + 3, within: LightProtocol.brightnessRange) else { return nil }
             value = .brightness(percent)
         case .temperature:
-            guard size == 5, buffer[payload + 2] == 0 else { return nil }
             let kelvin = Int(word(at: payload + 3))
             guard LightProtocol.temperatureRange.contains(kelvin) else { return nil }
-            target = word(at: payload)
             value = .temperature(kelvin)
+        case .rgb:
+            let color = LightRGB(red: Int(word(at: payload + 3)),
+                                 green: Int(word(at: payload + 5)),
+                                 blue: Int(word(at: payload + 7)))
+            guard color.isValid else { return nil }
+            value = .rgb(color)
+        case .hue:
+            guard let degrees = float(at: payload + 3, within: LightProtocol.hueRange) else { return nil }
+            value = .hue(degrees)
+        case .saturation:
+            guard let percent = float(at: payload + 3, within: LightProtocol.saturationRange) else { return nil }
+            value = .saturation(percent)
+        case .tint:
+            let offset = Int(Int8(bitPattern: buffer[payload + 3]))
+            guard LightProtocol.tintRange.contains(offset) else { return nil }
+            value = .tint(offset)
+        case .power:
+            let enabled = buffer[payload + 3]
+            guard enabled <= 1 else { return nil }
+            value = .power(enabled == 1)
+        case .mode:
+            guard let percent = float(at: payload + 3, within: LightProtocol.brightnessRange),
+                  let mode = LightMode(rawValue: buffer[payload + 7]) else { return nil }
+            value = .mode(mode, percent)
         }
         return LightReply(command: command, sequence: word(at: body + 2), targetID: target, value: value)
     }
