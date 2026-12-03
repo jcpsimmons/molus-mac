@@ -10,65 +10,86 @@ struct StudioView: View {
     private let ice = Color(red: 0.70, green: 0.84, blue: 1)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("MOLUS X100 RGB")
-                    .font(.system(size: 24, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                Label(light.isConnected ? "Connected" : "Disconnected",
-                      systemImage: light.isConnected ? "link" : "link.slash")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-
-            deviceControls
-            lightControls
-
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .top, spacing: 7) {
-                    if light.isBusy || light.isScanning {
-                        ProgressView().controlSize(.small)
-                    }
-                    Text(light.status)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("MOLUS X100 RGB")
+                        .font(.system(size: 24, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Label(light.isConnected ? "Connected" : "Disconnected",
+                          systemImage: light.isConnected ? "link" : "link.slash")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel("Status, " + light.status)
                 }
-                HStack {
-                    Button("10% brightness", action: light.dimToTen)
-                        .accessibilityLabel("Set brightness to ten percent")
-                        .help("Set brightness to 10% immediately.")
-                        .disabled(!light.isConnected || !light.hasReading || light.isBusy || light.powerEnabled == false)
-                    if let powered = light.powerEnabled {
-                        Button(powered ? "Standby" : "Wake", action: light.togglePower)
-                            .disabled(!light.isConnected || light.isBusy || light.isEffectRunning)
-                    }
-                    Spacer()
-                    if light.panel != .effects {
-                        Button("Apply to light") {
-                            hexDraft = nil
-                            hsiChoseBlack = false
-                            light.apply()
-                        }
-                            .keyboardShortcut(.return, modifiers: [.command])
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                            .disabled(!light.canApply || light.isBusy || light.isEffectRunning ||
-                                      (light.panel == .rgb && hexIssue != nil) ||
-                                      (light.panel == .color && hsiChoseBlack && light.intensity > 0))
-                    }
+                deviceControls
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
+            .fixedSize(horizontal: false, vertical: true)
+
+            GeometryReader { viewport in
+                ScrollView(.vertical) {
+                    lightControls(wide: viewport.size.width >= 800)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 6)
                 }
             }
+
+            Divider()
+            actionFooter
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(24)
-        .frame(minWidth: 510, idealWidth: 560, maxWidth: .infinity,
-               minHeight: 390, alignment: .topLeading)
+        .frame(minWidth: 460, idealWidth: 560, maxWidth: .infinity,
+               minHeight: 320, idealHeight: 490, maxHeight: .infinity)
         .onChange(of: light.panel) { _ in resetColorEntry() }
         .onChange(of: light.canRGB) { _ in hexDraft = nil }
         .onChange(of: light.canColor) { _ in hsiChoseBlack = false }
         .onChange(of: light.selectedID) { _ in resetColorEntry() }
+    }
+
+    private var actionFooter: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 7) {
+                if light.isBusy || light.isScanning {
+                    ProgressView().controlSize(.small)
+                }
+                Text(light.status)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help(light.status)
+                    .accessibilityLabel("Status, " + light.status)
+            }
+            HStack {
+                Button("10% brightness", action: light.dimToTen)
+                    .accessibilityLabel("Set brightness to ten percent")
+                    .help("Set brightness to 10% immediately.")
+                    .disabled(!light.isConnected || !light.hasReading || light.isBusy || light.powerEnabled == false)
+                if let powered = light.powerEnabled {
+                    Button(powered ? "Standby" : "Wake", action: light.togglePower)
+                        .disabled(!light.isConnected || light.isBusy || light.isEffectRunning)
+                }
+                Spacer()
+                if light.panel != .effects {
+                    Button("Apply to light") {
+                        hexDraft = nil
+                        hsiChoseBlack = false
+                        light.apply()
+                    }
+                        .keyboardShortcut(.return, modifiers: [.command])
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(!light.canApply || light.isBusy || light.isEffectRunning ||
+                                  (light.panel == .rgb && hexIssue != nil) ||
+                                  (light.panel == .color && hsiChoseBlack && light.intensity > 0))
+                }
+            }
+        }
     }
 
     private var deviceControls: some View {
@@ -98,14 +119,14 @@ struct StudioView: View {
         }
     }
 
-    private var lightControls: some View {
+    private var brightnessControl: some View {
+        control(label: "Brightness", icon: "sun.max", value: $light.intensity,
+                available: light.hasReading, range: 0...100, step: 1, unit: "%",
+                low: "0%", high: "100%", tint: amber)
+    }
+
+    private func lightControls(wide: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if light.panel != .effects {
-                control(label: "Brightness", icon: "sun.max", value: $light.intensity,
-                        available: light.hasReading, range: 0...100, step: 1, unit: "%",
-                        low: "0%", high: "100%", tint: amber)
-                Divider().overlay(Color.white.opacity(0.12))
-            }
             Picker("Controls", selection: $light.panel) {
                 Text("White").tag(LightPanel.white)
                 Text("HSI").tag(LightPanel.color)
@@ -115,74 +136,22 @@ struct StudioView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(light.isBusy || light.isEffectRunning)
-            switch light.panel {
-            case .white:
-                control(label: "White temperature", icon: "thermometer.medium", value: $light.kelvin,
-                        available: light.hasTemperature, range: 2500...10000, step: 100, unit: " K",
-                        low: "2,500 K", high: "10,000 K", tint: ice)
-                if light.canTint {
-                    fineControl("Green–magenta tint", value: $light.tint, range: -10...10,
-                                unit: "", tint: Color(red: 0.92, green: 0.72, blue: 0.89))
+            if wide && light.panel != .effects {
+                HStack(alignment: .top, spacing: 20) {
+                    brightnessControl.frame(width: 240)
+                    Divider()
+                    VStack(alignment: .leading, spacing: 12) { panelControls }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            case .color:
-                if light.canColor {
-                    VStack(spacing: 10) {
-                        HStack {
-                            Label("Hue and saturation", systemImage: "paintpalette").font(.headline)
-                            Spacer()
-                            ColorPicker("Choose color", selection: selectedColor, supportsOpacity: false)
-                                .labelsHidden()
-                                .accessibilityLabel("Choose light color")
-                        }
-                        Text(hsiChoseBlack && light.intensity > 0 ?
-                             "For black, set Brightness to 0%, then apply." :
-                             "The picker sets hue and saturation. Brightness is controlled separately.")
-                            .font(.caption)
-                            .foregroundStyle(hsiChoseBlack && light.intensity > 0 ? amber : Color.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        fineControl("Hue", value: sliderInput($light.hue), range: 0...360, unit: "°",
-                                    tint: Color(hue: light.hue / 360, saturation: 0.6, brightness: 1))
-                        fineControl("Saturation", value: sliderInput($light.saturation), range: 0...100, unit: "%",
-                                    tint: ice)
-                    }
-                    .disabled(!light.isConnected || light.isBusy)
-                } else {
-                    HStack {
-                        Text(light.isConnected ? "Waiting for hue and saturation from the light." :
-                             "Connect the light to read its color settings.")
-                            .font(.callout)
-                        Spacer()
-                        Button("Load color settings", action: light.refreshPanel)
-                            .disabled(!light.isConnected || light.isBusy)
-                    }
+            } else {
+                if light.panel != .effects {
+                    brightnessControl
+                    Divider()
                 }
-            case .rgb:
-                if light.canRGB {
-                    rgbControls
-                        .disabled(!light.isConnected || light.isBusy)
-                } else {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text(light.isConnected ? "Waiting for red, green and blue from the light." :
-                             "Connect the light to read its RGB settings.")
-                            .font(.callout)
-                        HStack {
-                            Button("Load RGB settings", action: light.refreshPanel)
-                            if light.canColor {
-                                Button("Use HSI color picker") { light.panel = .color }
-                            }
-                        }
-                        .disabled(!light.isConnected || light.isBusy)
-                    }
-                }
-            case .effects:
-                LightEffectsView(light: light)
-                if light.isEffectRunning {
-                    Text("Stop the effect to switch modes.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                panelControls
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
         .background(
             RoundedRectangle(cornerRadius: 12)
@@ -191,6 +160,77 @@ struct StudioView: View {
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
         )
         .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private var panelControls: some View {
+        switch light.panel {
+        case .white:
+            control(label: "White temperature", icon: "thermometer.medium", value: $light.kelvin,
+                    available: light.hasTemperature, range: 2500...10000, step: 100, unit: " K",
+                    low: "2,500 K", high: "10,000 K", tint: ice)
+            if light.canTint {
+                fineControl("Green–magenta tint", value: $light.tint, range: -10...10,
+                            unit: "", tint: Color(red: 0.92, green: 0.72, blue: 0.89))
+            }
+        case .color:
+            if light.canColor {
+                VStack(spacing: 10) {
+                    HStack {
+                        Label("Hue and saturation", systemImage: "paintpalette").font(.headline)
+                        Spacer()
+                        ColorPicker("Choose color", selection: selectedColor, supportsOpacity: false)
+                            .labelsHidden()
+                            .accessibilityLabel("Choose light color")
+                    }
+                    Text(hsiChoseBlack && light.intensity > 0 ?
+                         "For black, set Brightness to 0%, then apply." :
+                         "The picker sets hue and saturation. Brightness is controlled separately.")
+                        .font(.caption)
+                        .foregroundStyle(hsiChoseBlack && light.intensity > 0 ? amber : Color.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    fineControl("Hue", value: sliderInput($light.hue), range: 0...360, unit: "°",
+                                tint: Color(hue: light.hue / 360, saturation: 0.6, brightness: 1))
+                    fineControl("Saturation", value: sliderInput($light.saturation), range: 0...100, unit: "%",
+                                tint: ice)
+                }
+                .disabled(!light.isConnected || light.isBusy)
+            } else {
+                HStack {
+                    Text(light.isConnected ? "Waiting for hue and saturation from the light." :
+                         "Connect the light to read its color settings.")
+                        .font(.callout)
+                    Spacer()
+                    Button("Load color settings", action: light.refreshPanel)
+                        .disabled(!light.isConnected || light.isBusy)
+                }
+            }
+        case .rgb:
+            if light.canRGB {
+                rgbControls
+                    .disabled(!light.isConnected || light.isBusy)
+            } else {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(light.isConnected ? "Waiting for red, green and blue from the light." :
+                         "Connect the light to read its RGB settings.")
+                        .font(.callout)
+                    HStack {
+                        Button("Load RGB settings", action: light.refreshPanel)
+                        if light.canColor {
+                            Button("Use HSI color picker") { light.panel = .color }
+                        }
+                    }
+                    .disabled(!light.isConnected || light.isBusy)
+                }
+            }
+        case .effects:
+            LightEffectsView(light: light)
+            if light.isEffectRunning {
+                Text("Stop the effect to switch modes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var selectedColor: Binding<Color> {

@@ -25,6 +25,7 @@ struct MolusApp: App {
             StudioView(light: light)
                 .onAppear { delegate.light = light }
         }
-        .windowResizability(.contentSize)
+        .defaultSize(width: 560, height: 490)
+        .windowResizability(.contentMinSize)
     }
 }
