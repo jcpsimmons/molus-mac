@@ -40,7 +40,7 @@ struct StudioView: View {
                     Button("10% brightness", action: light.dimToTen)
                         .accessibilityLabel("Set brightness to ten percent")
                         .help("Set brightness to 10% immediately.")
-                        .disabled(!light.isConnected || !light.hasReading || light.isBusy)
+                        .disabled(!light.isConnected || !light.hasReading || light.isBusy || light.powerEnabled == false)
                     if let powered = light.powerEnabled {
                         Button(powered ? "Standby" : "Wake", action: light.togglePower)
                             .disabled(!light.isConnected || light.isBusy || light.isEffectRunning)
@@ -140,9 +140,9 @@ struct StudioView: View {
                             .font(.caption)
                             .foregroundStyle(hsiChoseBlack && light.intensity > 0 ? amber : Color.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        fineControl("Hue", value: $light.hue, range: 0...360, unit: "°",
+                        fineControl("Hue", value: sliderInput($light.hue), range: 0...360, unit: "°",
                                     tint: Color(hue: light.hue / 360, saturation: 0.6, brightness: 1))
-                        fineControl("Saturation", value: $light.saturation, range: 0...100, unit: "%",
+                        fineControl("Saturation", value: sliderInput($light.saturation), range: 0...100, unit: "%",
                                     tint: ice)
                     }
                     .disabled(!light.isConnected || light.isBusy)
@@ -219,10 +219,17 @@ struct StudioView: View {
             Text(hexIssue ?? "Hex sets the three RGB channels. Brightness is controlled separately.")
                 .font(.caption)
                 .foregroundStyle(hexIssue == nil ? Color.secondary : amber)
-            fineControl("Red", value: $light.red, range: 0...255, unit: "", tint: .red)
-            fineControl("Green", value: $light.green, range: 0...255, unit: "", tint: .green)
-            fineControl("Blue", value: $light.blue, range: 0...255, unit: "", tint: ice)
+            fineControl("Red", value: sliderInput($light.red), range: 0...255, unit: "", tint: .red)
+            fineControl("Green", value: sliderInput($light.green), range: 0...255, unit: "", tint: .green)
+            fineControl("Blue", value: sliderInput($light.blue), range: 0...255, unit: "", tint: ice)
         }
+    }
+
+    private func sliderInput(_ value: Binding<Double>) -> Binding<Double> {
+        Binding(get: { value.wrappedValue }, set: {
+            resetColorEntry()
+            value.wrappedValue = $0
+        })
     }
 
     private var pickedRGB: Binding<Color> {

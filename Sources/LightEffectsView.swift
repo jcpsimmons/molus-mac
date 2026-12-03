@@ -16,7 +16,7 @@ struct LightEffectsView: View {
                     Button("Stop effect", action: light.stopEffect)
                 } else {
                     Button("Start effect", action: light.startEffect)
-                        .disabled(!light.effectReady)
+                        .disabled(!light.effectReady || light.isBusy)
                 }
             }
             Text("Effects peak at the starting brightness. Stop restores that level.")
