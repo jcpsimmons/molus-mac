@@ -119,9 +119,9 @@ struct StudioView: View {
                         .fill(StudioTheme.hairline)
                         .frame(height: 1)
 
-                    actionFooter(wide: isWide && isShort)
+                    actionFooter
                         .padding(.horizontal, 18)
-                        .padding(.vertical, isShort ? 8 : 10)
+                        .padding(.vertical, isShort ? 7 : 9)
                         .background(Color.black.opacity(0.24))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -220,7 +220,7 @@ struct StudioView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Standby and power options")
-                    .help("Configure standby on sleep, auto-standby timer, auto-connect, and live sync")
+                    .help("Configure standby on sleep, auto-standby timer, and auto-connect")
                     .popover(isPresented: $showStandbyOptions, arrowEdge: .bottom) {
                         StandbyOptionsPopover(light: light, preferences: preferences)
                     }
@@ -629,7 +629,7 @@ struct StudioView: View {
                     endPoint: .trailing
                 ),
                 isDisabled: disabled,
-                onEdit: { light.scheduleLiveSyncIfEnabled() },
+                onEdit: { light.scheduleAutoApply() },
                 accessibilityLabel: "Brightness",
                 accessibilityValue: light.hasReading ? "\(Int(light.intensity.rounded()))%" : "No reading"
             )
@@ -639,7 +639,7 @@ struct StudioView: View {
                     let isCurrent = light.hasReading && Int(light.intensity.rounded()) == step
                     Button("\(step)%") {
                         light.intensity = Double(step)
-                        light.scheduleLiveSyncIfEnabled()
+                        light.scheduleAutoApply()
                     }
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .frame(maxWidth: .infinity)
@@ -710,7 +710,7 @@ struct StudioView: View {
                         endPoint: .trailing
                     ),
                     isDisabled: disabled,
-                    onEdit: { light.scheduleLiveSyncIfEnabled() },
+                    onEdit: { light.scheduleAutoApply() },
                     accessibilityLabel: "White temperature",
                     accessibilityValue: light.hasTemperature ? "\(Int(light.kelvin)) K" : "No reading"
                 )
@@ -721,7 +721,7 @@ struct StudioView: View {
                         let pillColor = Color.kelvinColor(Double(step))
                         Button(String(step) + "K") {
                             light.kelvin = Double(step)
-                            light.scheduleLiveSyncIfEnabled()
+                            light.scheduleAutoApply()
                         }
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .frame(maxWidth: .infinity)
@@ -781,7 +781,7 @@ struct StudioView: View {
                 }
 
                 if hsiChoseBlack && light.intensity > 0 {
-                    Text("For black, set Brightness to 0%, then apply.")
+                    Text("For black, drag Brightness to 0%.")
                         .font(.caption)
                         .foregroundStyle(StudioTheme.amber)
                 }
@@ -824,7 +824,7 @@ struct StudioView: View {
                             resetColorEntry()
                             light.hue = h
                             light.saturation = s
-                            light.scheduleLiveSyncIfEnabled()
+                            light.scheduleAutoApply()
                         } label: {
                             Circle()
                                 .fill(Color(hue: h / 360, saturation: s / 100, brightness: 1))
@@ -979,7 +979,7 @@ struct StudioView: View {
                 trackGradient: gradient,
                 centerTick: centerTick,
                 isDisabled: disabled,
-                onEdit: { light.scheduleLiveSyncIfEnabled() },
+                onEdit: { light.scheduleAutoApply() },
                 accessibilityLabel: title,
                 accessibilityValue: formatted
             )
@@ -994,58 +994,8 @@ struct StudioView: View {
 
     // MARK: - Pinned Action Footer
 
-    private func actionFooter(wide: Bool) -> some View {
-        Group {
-            if wide {
-                HStack(spacing: 10) {
-                    footerQuickButtons
-                    Rectangle()
-                        .fill(StudioTheme.hairline)
-                        .frame(width: 1, height: 18)
-                    footerStatusRow
-                    Spacer(minLength: 6)
-                    applyActionButton
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    footerStatusRow
-                    HStack(spacing: 8) {
-                        footerQuickButtons
-                        Spacer()
-                        applyActionButton
-                    }
-                }
-            }
-        }
-    }
-
-    private var footerStatusRow: some View {
-        HStack(alignment: .center, spacing: 7) {
-            if light.isBusy || light.isScanning {
-                ProgressView().controlSize(.small)
-            } else {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 6.5, height: 6.5)
-            }
-            Text(light.status)
-                .font(.system(size: 12))
-                .foregroundStyle(Color.white.opacity(0.68))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .help(light.status)
-                .accessibilityLabel("Status, " + light.status)
-
-            if let remaining = light.standbyCountdownRemaining {
-                Label(StandbyOptionsPopover.formatCountdown(remaining), systemImage: "timer")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(StudioTheme.standbyAccent)
-            }
-        }
-    }
-
-    private var footerQuickButtons: some View {
-        HStack(spacing: 8) {
+    private var actionFooter: some View {
+        HStack(spacing: 10) {
             Button(action: light.dimToTen) {
                 Label("10% Dim", systemImage: "sun.min")
             }
@@ -1055,47 +1005,48 @@ struct StudioView: View {
             .disabled(!light.isConnected || !light.hasReading || light.isBusy || light.isInStandby)
             .opacity((!light.isConnected || !light.hasReading || light.isBusy || light.isInStandby) ? 0.45 : 1)
 
-            Button {
-                preferences.liveSync.toggle()
-            } label: {
-                Label("Live", systemImage: preferences.liveSync ? "bolt.fill" : "bolt")
-            }
-            .buttonStyle(StudioPillButtonStyle(tone: preferences.liveSync ? .standby : .neutral, compact: true))
-            .help("When enabled, slider drags push directly to the light without clicking Apply")
-        }
-    }
-
-    @ViewBuilder
-    private var applyActionButton: some View {
-        if light.panel != .effects {
-            let applyDisabled = !light.canApply || light.isBusy || light.isEffectRunning ||
-                (light.panel == .rgb && hexIssue != nil) ||
-                (light.panel == .color && hsiChoseBlack && light.intensity > 0)
-            Button {
-                hexDraft = nil
-                hsiChoseBlack = false
-                light.apply()
-            } label: {
-                HStack(spacing: 6) {
-                    if light.hasUnappliedChanges && !applyDisabled {
-                        Circle()
-                            .fill(Color(red: 0.08, green: 0.06, blue: 0.02))
-                            .frame(width: 6, height: 6)
-                    }
-                    Text("Apply to light")
+            if light.isEffectRunning {
+                Button(action: light.stopEffect) {
+                    Label("Stop \(light.selectedEffect.rawValue)", systemImage: "stop.fill")
                 }
+                .buttonStyle(StudioPillButtonStyle(tone: .standby, compact: true))
             }
-            .keyboardShortcut(.return, modifiers: [.command])
-            .buttonStyle(StudioPillButtonStyle(tone: .amber))
-            .disabled(applyDisabled)
-            .opacity(applyDisabled ? 0.42 : 1)
+
+            Rectangle()
+                .fill(StudioTheme.hairline)
+                .frame(width: 1, height: 16)
+
+            HStack(alignment: .center, spacing: 7) {
+                if light.isBusy || light.isScanning || light.isSyncing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 6.5, height: 6.5)
+                }
+                Text(light.status)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.68))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(light.status)
+                    .accessibilityLabel("Status, " + light.status)
+            }
+
+            Spacer(minLength: 6)
+
+            if let remaining = light.standbyCountdownRemaining {
+                Label(StandbyOptionsPopover.formatCountdown(remaining), systemImage: "timer")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(StudioTheme.standbyAccent)
+            }
         }
     }
 
     private var statusDotColor: Color {
         if !light.isConnected { return Color.white.opacity(0.32) }
         if light.isInStandby { return StudioTheme.standbyAccent }
-        if light.hasUnappliedChanges { return StudioTheme.amber }
+        if light.isSyncing { return StudioTheme.amber }
         return StudioTheme.emerald
     }
 
@@ -1107,7 +1058,7 @@ struct StudioView: View {
         } set: { color in
             guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return }
             stageHSI(rgb)
-            light.scheduleLiveSyncIfEnabled()
+            light.scheduleAutoApply()
         }
     }
 
@@ -1127,7 +1078,7 @@ struct StudioView: View {
             light.red = (min(1, max(0, rgb.redComponent)) * 255).rounded()
             light.green = (min(1, max(0, rgb.greenComponent)) * 255).rounded()
             light.blue = (min(1, max(0, rgb.blueComponent)) * 255).rounded()
-            light.scheduleLiveSyncIfEnabled()
+            light.scheduleAutoApply()
         }
     }
 
@@ -1141,7 +1092,7 @@ struct StudioView: View {
             light.red = Double((value >> 16) & 255)
             light.green = Double((value >> 8) & 255)
             light.blue = Double(value & 255)
-            light.scheduleLiveSyncIfEnabled()
+            light.scheduleAutoApply()
         }
     }
 

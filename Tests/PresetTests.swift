@@ -39,13 +39,11 @@ struct PresetTests {
         precondition(prefs.wakeOnUnlock == false)
         precondition(prefs.standbyOnQuit == false)
         precondition(prefs.autoStandby == .off)
-        precondition(prefs.liveSync == false)
 
         prefs.standbyOnSleep = true
         prefs.wakeOnUnlock = true
         prefs.standbyOnQuit = true
         prefs.autoStandby = .thirtyMinutes
-        prefs.liveSync = true
         let id = UUID()
         prefs.lastDeviceID = id
 
@@ -54,7 +52,6 @@ struct PresetTests {
         precondition(reloadedPrefs.wakeOnUnlock == true)
         precondition(reloadedPrefs.standbyOnQuit == true)
         precondition(reloadedPrefs.autoStandby == .thirtyMinutes)
-        precondition(reloadedPrefs.liveSync == true)
         precondition(reloadedPrefs.lastDeviceID == id)
 
         // Turning off standbyOnSleep clears wakeOnUnlock

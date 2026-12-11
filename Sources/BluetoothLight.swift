@@ -15,6 +15,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     @Published private(set) var isScanning = false
     @Published private(set) var isConnected = false
     @Published private(set) var isBusy = false
+    @Published private(set) var isSyncing = false
     @Published private(set) var hasReading = false
     @Published private(set) var hasTemperature = false
     @Published var intensity = 0.0
@@ -42,7 +43,15 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         }
     }
     @Published var selectedEffect = LightEffect.defaultEffect
-    @Published var effectSpeed: Double = 1.0
+    @Published var effectSpeed: Double = 1.0 {
+        didSet {
+            if isEffectRunning && task == nil && effectExit == nil {
+                effectTick?.cancel()
+                effectTick = nil
+                scheduleEffectFrame(immediate: true)
+            }
+        }
+    }
     @Published private(set) var isEffectRunning = false
     @Published private(set) var liveEffectFrame: EffectFrame?
 
@@ -219,7 +228,12 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private var standbyTriggeredBySleep = false
     private var autoStandbyDeadline: Date?
     private var autoStandbyTimer: Timer?
-    private var liveSyncWork: DispatchWorkItem?
+    private var autoApplyWork: DispatchWorkItem?
+    private var pendingAutoApply = false
+    private var effectDebounceWork: DispatchWorkItem?
+    private var pendingEffectStart: LightEffect?
+    private var pendingPreset: LightPreset?
+    private var pendingStandbyReason: String?
     private var cancellables: Set<AnyCancellable> = []
 
     init(preferences: StandbyPreferences = StandbyPreferences(),
@@ -276,15 +290,57 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         }
     }
 
-    func scheduleLiveSyncIfEnabled() {
-        guard preferences.liveSync, canApply else { return }
-        liveSyncWork?.cancel()
+    /// Debounces any parameter change (slider drag, quick pill, hex, color picker) and sends it straight to the light.
+    func scheduleAutoApply() {
+        guard isConnected, hasReading, !isInStandby, !isEffectRunning, panel != .effects else { return }
+        if panel == .color && !canColor { return }
+        if panel == .rgb && !canRGB { return }
+        autoApplyWork?.cancel()
+        pendingAutoApply = true
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.preferences.liveSync, self.canApply, self.task == nil else { return }
-            self.apply()
+            guard let self else { return }
+            self.autoApplyWork = nil
+            self.flushAutoApplyIfReady()
         }
-        liveSyncWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+        autoApplyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+    }
+
+    private func flushAutoApplyIfReady() {
+        guard pendingAutoApply else { return }
+        guard isConnected, hasReading, !isInStandby, !isEffectRunning, panel != .effects else {
+            pendingAutoApply = false
+            return
+        }
+        guard task == nil else { return }
+        pendingAutoApply = false
+        let color = LightRGB(red: Int(red.rounded()), green: Int(green.rounded()), blue: Int(blue.rounded()))
+        let draft = LampDraft(brightness: intensity, temperature: kelvin, hue: hue, saturation: saturation, tint: tint, rgb: color)
+        let plan = LampChange.settings(panel: panel, actual: actual, draft: draft)
+        guard !plan.operations.isEmpty else {
+            isSyncing = false
+            return
+        }
+        change = plan
+        begin(.settings, plan.operations, "Syncing to light…")
+    }
+
+    /// Debounced 1-click effect trigger: clicking a card starts or hot-swaps; clicking the active running card stops it.
+    func triggerEffectCard(_ effect: LightEffect) {
+        guard canRunEffect(effect) else { return }
+        effectDebounceWork?.cancel()
+        if isEffectRunning && selectedEffect == effect {
+            stopEffect()
+            return
+        }
+        selectedEffect = effect
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.effectDebounceWork = nil
+            self.startEffect(effect)
+        }
+        effectDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: work)
     }
 
     func resetAutoStandbyTimer() {
@@ -488,8 +544,14 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private func finish(_ message: String) {
         timeout?.cancel()
         timeout = nil
-        liveSyncWork?.cancel()
-        liveSyncWork = nil
+        autoApplyWork?.cancel()
+        autoApplyWork = nil
+        pendingAutoApply = false
+        effectDebounceWork?.cancel()
+        effectDebounceWork = nil
+        pendingEffectStart = nil
+        pendingPreset = nil
+        pendingStandbyReason = nil
         autoStandbyTimer?.invalidate()
         autoStandbyTimer = nil
         autoStandbyDeadline = nil
@@ -527,6 +589,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         hasTemperature = false
         isConnected = false
         isBusy = false
+        isSyncing = false
         status = message
         finishQuitIfNeeded()
     }
@@ -600,13 +663,15 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func apply() {
         guard canApply, task == nil else { return }
-        liveSyncWork?.cancel()
+        autoApplyWork?.cancel()
+        autoApplyWork = nil
+        pendingAutoApply = false
         let color = LightRGB(red: Int(red.rounded()), green: Int(green.rounded()), blue: Int(blue.rounded()))
         let draft = LampDraft(brightness: intensity, temperature: kelvin, hue: hue, saturation: saturation, tint: tint, rgb: color)
         let plan = LampChange.settings(panel: panel, actual: actual, draft: draft)
-        guard !plan.operations.isEmpty else { status = "Controls already match the fixture."; return }
+        guard !plan.operations.isEmpty else { status = "Synced."; return }
         change = plan
-        begin(.settings, plan.operations, "Applying settings to light…")
+        begin(.settings, plan.operations, "Syncing to light…")
     }
 
     func setBrightnessImmediate(_ percent: Int) {
@@ -629,8 +694,16 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func applyPreset(_ preset: LightPreset) {
         guard isConnected, hasReading, !isBusy, !isEffectRunning else { return }
-        liveSyncWork?.cancel()
+        autoApplyWork?.cancel()
+        autoApplyWork = nil
+        pendingAutoApply = false
+        pendingEffectStart = nil
         standbyTriggeredBySleep = false
+        if task != nil {
+            pendingPreset = preset
+            return
+        }
+        pendingPreset = nil
 
         var ops: [LampOperation] = []
         var needsWake = false
@@ -710,12 +783,23 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func enterStandby(reason: String = "Putting the light in standby…") {
         guard isConnected, hasReading else { return }
-        liveSyncWork?.cancel()
+        autoApplyWork?.cancel()
+        autoApplyWork = nil
+        pendingAutoApply = false
+        effectDebounceWork?.cancel()
+        effectDebounceWork = nil
+        pendingEffectStart = nil
+        pendingPreset = nil
+        pendingStandbyReason = nil
         if isEffectRunning {
             endEffect(.standby)
             return
         }
-        guard task == nil else { return }
+        guard task == nil else {
+            pendingStandbyReason = reason
+            return
+        }
+        pendingStandbyReason = nil
         if powerEnabled != nil {
             begin(.power(false), [.write(.power, 0), .read(.power)], reason)
         } else {
@@ -751,7 +835,11 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             if task == nil { scheduleEffectFrame(immediate: true) }
             return
         }
-        guard task == nil else { return }
+        guard task == nil else {
+            pendingEffectStart = selectedEffect
+            return
+        }
+        pendingEffectStart = nil
         isEffectRunning = true
         effectAppliedMode = nil
         lastEffectFrame = nil
@@ -759,7 +847,14 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         begin(.effectStart, [.read(.brightness), .read(.deviceMode)], "Preparing \(selectedEffect.rawValue)…")
     }
 
-    func stopEffect() { endEffect(.restore) }
+    func stopEffect() {
+        effectDebounceWork?.cancel()
+        effectDebounceWork = nil
+        pendingEffectStart = nil
+        pendingPreset = nil
+        pendingStandbyReason = nil
+        endEffect(.restore)
+    }
 
     private func endEffect(_ action: EffectExit) {
         guard isEffectRunning else { finishQuitIfNeeded(); return }
@@ -901,7 +996,18 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private func begin(_ kind: TaskKind, _ operations: [LampOperation], _ message: String) {
         task = kind
         queue = operations
-        if case .effectFrame = kind { isBusy = false } else { isBusy = true }
+        switch kind {
+        case .effectFrame:
+            isBusy = false
+            isSyncing = false
+        case .settings:
+            // Keep sliders live and responsive while debounced settings write in the background.
+            isBusy = false
+            isSyncing = true
+        default:
+            isBusy = true
+            isSyncing = false
+        }
         status = message
         next()
     }
@@ -1105,7 +1211,15 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         active = nil
         task = nil
         isBusy = false
-        showReadings()
+        isSyncing = false
+        let userStillEditing = pendingAutoApply || autoApplyWork != nil
+        if case .settings = completedTask, userStillEditing {
+            // Avoid snapping sliders backward while the user is still dragging.
+            powerEnabled = actual.power
+            activeMode = actual.mode ?? actual.lastRequestedMode
+        } else {
+            showReadings()
+        }
         switch completedTask {
         case .initial:
             syncPanelToFixtureMode()
@@ -1121,13 +1235,38 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             else if isInStandby { status = "Light is in standby." }
             else { status = "Settings synced from fixture." }
             resetAutoStandbyTimer()
+            if let queuedEffect = pendingEffectStart {
+                pendingEffectStart = nil
+                startEffect(queuedEffect)
+            }
         case .settings, .dim:
             let confirmed = change?.matches(actual) == true
             let selectedMode = change?.operations.contains { if case .mode = $0 { return true }; return false } == true
             change = nil
+            if let standbyReason = pendingStandbyReason {
+                pendingStandbyReason = nil
+                enterStandby(reason: standbyReason)
+                return
+            }
+            if let preset = pendingPreset {
+                pendingPreset = nil
+                applyPreset(preset)
+                return
+            }
+            if let queuedEffect = pendingEffectStart {
+                pendingEffectStart = nil
+                startEffect(queuedEffect)
+                return
+            }
+            if userStillEditing {
+                if autoApplyWork == nil {
+                    flushAutoApplyIfReady()
+                }
+                return
+            }
             if !confirmed { status = "Fixture reported different values. Current readings shown." }
-            else if selectedMode && actual.mode == nil { status = "Channel values confirmed. Active mode not reported." }
-            else { status = "Applied and confirmed." }
+            else if selectedMode && actual.mode == nil { status = "Synced." }
+            else { status = "Synced." }
             resetAutoStandbyTimer()
         case .preset(let name):
             let confirmed = change?.matches(actual) == true

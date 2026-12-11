@@ -22,7 +22,7 @@ The build script creates a locally signed app bundle (including the custom app i
 | Control | What it does |
 | --- | --- |
 | **Standby / Wake** (`⇧⌘P`) | Always-visible power toggle in the header and menu bar. Uses the fixture’s native hardware standby (`0x1008`), keeping Bluetooth connected and preserving your brightness and color mode for instant wake. Falls back to 0% brightness dimming if a fixture omits `0x1008`. |
-| **Standby Options** | Configure **Standby when Mac sleeps or locks**, optional **Wake when Mac unlocks**, **Enter standby on app quit**, **Auto-standby timer** (`15 min` – `2 hours`), **Auto-connect**, and **Live slider sync**. |
+| **Standby Options** | Configure **Standby when Mac sleeps or locks**, optional **Wake when Mac unlocks**, **Enter standby on app quit**, **Auto-standby timer** (`15 min` – `2 hours`), and **Auto-connect**. |
 | **Presets** | One-click built-in studio presets (**Studio Key**, **Warm Desk**, **Low Fill**, **Full Daylight**, **Amber Rim**, **Cyber Teal**) plus **Save Current** to store custom presets (right-click a custom preset to delete). Clicking a preset automatically wakes the light if it is in standby. |
 | **White** | Adjust 2,500–10,000 K color temperature on a blackbody spectrum slider with quick Kelvin pills (`2700K`–`6500K`) and green–magenta tint (`-10` to `+10`). |
 | **HSI** | Choose hue (`0–360°`) on a spectrum slider, saturation (`0–100%`), quick studio color dots, or the macOS color picker. |
@@ -30,7 +30,7 @@ The build script creates a locally signed app bundle (including the custom app i
 | **Effects (23)** | Run 23 Mac-driven lighting effects across **Ambient** (Breathe, Candlelight, Slow fade, Fireplace, Campfire, Heartbeat), **Cinema** (Lightning, TV Glow, Paparazzi, Bad Bulb, Welding Arc, Fireworks), **Color** (Aurora, Cyberpunk, Lava Lamp, Ocean Swell, Sunset Drift, Spectrum), and **Sci-Fi & Alert** (Police, Ambulance, Red Alert, Party Strobe, Warp Core) with `0.5×`–`2×` speed control and live hot-swapping. **Stop** restores your exact pre-effect mode, color, and brightness. |
 | **Menu Bar Remote** | Quick bulb icon in the macOS menu bar showing live state, **Standby / Wake**, quick brightness steps, and all presets without opening the main window. |
 
-By default, dragging sliders stages changes until you click **Apply to light** (`⌘↩`). Toggle **Live** in the footer (or in Standby Options) for debounced instant slider updates.
+All sliders, quick-step pills, hex/color inputs, presets, and effect cards automatically debounce and sync straight to the light — no separate Apply button required. Clicking a running effect card again (or **Stop**) restores your exact pre-effect lighting.
 
 The X100 RGB also has 18 built-in FX and a music-reactive mode accessible from the fixture’s **SELECT** dial. [X100 RGB specifications](https://www.zhiyun-tech.com/en/product/param/1077) · [Fixture manual](https://zhiyun-website-shenzhen.oss-cn-shenzhen.aliyuncs.com/instruction/20250428/1745827211348-TwkXfXAY.pdf#page=25)
 

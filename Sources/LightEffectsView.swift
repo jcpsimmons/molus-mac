@@ -49,18 +49,9 @@ struct LightEffectsView: View {
 
                 if light.isEffectRunning {
                     Button(action: light.stopEffect) {
-                        Label("Stop", systemImage: "stop.fill")
+                        Label("Stop \(light.selectedEffect.rawValue)", systemImage: "stop.fill")
                     }
                     .buttonStyle(StudioPillButtonStyle(tone: .standby, compact: true))
-                } else {
-                    Button {
-                        light.startEffect()
-                    } label: {
-                        Label("Start", systemImage: "play.fill")
-                    }
-                    .buttonStyle(StudioPillButtonStyle(tone: .amber, compact: true))
-                    .disabled(!light.canRunEffect(light.selectedEffect) || light.isBusy)
-                    .opacity((!light.canRunEffect(light.selectedEffect) || light.isBusy) ? 0.45 : 1)
                 }
             }
 
@@ -87,8 +78,8 @@ struct LightEffectsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text(light.isEffectRunning
-                     ? "Click any card to hot-swap live. Stop restores your exact pre-effect mode, color, and brightness."
-                     : "All effects peak under your current brightness ceiling and restore your lighting cleanly on Stop.")
+                     ? "Click any card to switch live, or click the active card to stop and restore your original light."
+                     : "Click any effect to run it immediately. Stop restores your exact pre-effect mode, color, and brightness.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -129,11 +120,7 @@ struct LightEffectsView: View {
         let accent = effect.previewColors.first ?? StudioTheme.amber
 
         return Button {
-            if light.isEffectRunning {
-                light.startEffect(effect)
-            } else {
-                light.selectedEffect = effect
-            }
+            light.triggerEffectCard(effect)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 // Mini spectrum/mood bar across top of card

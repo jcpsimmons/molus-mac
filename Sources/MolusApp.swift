@@ -190,10 +190,6 @@ struct MolusApp: App {
                     get: { light.preferences.standbyOnQuit },
                     set: { light.preferences.standbyOnQuit = $0 }
                 ))
-                Toggle("Live Slider Sync", isOn: Binding(
-                    get: { light.preferences.liveSync },
-                    set: { light.preferences.liveSync = $0 }
-                ))
             }
         }
 

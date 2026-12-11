@@ -32,7 +32,6 @@ final class StandbyPreferences: ObservableObject {
         static let wakeOnUnlock = "molus.wakeOnUnlock"
         static let standbyOnQuit = "molus.standbyOnQuit"
         static let autoStandbyMinutes = "molus.autoStandbyMinutes"
-        static let liveSync = "molus.liveSync"
     }
 
     private let defaults: UserDefaults
@@ -55,9 +54,6 @@ final class StandbyPreferences: ObservableObject {
     @Published var autoStandby: AutoStandbyInterval {
         didSet { defaults.set(autoStandby.rawValue, forKey: Key.autoStandbyMinutes) }
     }
-    @Published var liveSync: Bool {
-        didSet { defaults.set(liveSync, forKey: Key.liveSync) }
-    }
 
     var lastDeviceID: UUID? {
         get { defaults.string(forKey: Key.lastDeviceID).flatMap(UUID.init(uuidString:)) }
@@ -75,6 +71,5 @@ final class StandbyPreferences: ObservableObject {
         self.wakeOnUnlock = defaults.bool(forKey: Key.wakeOnUnlock)
         self.standbyOnQuit = defaults.bool(forKey: Key.standbyOnQuit)
         self.autoStandby = AutoStandbyInterval(rawValue: defaults.integer(forKey: Key.autoStandbyMinutes)) ?? .off
-        self.liveSync = defaults.bool(forKey: Key.liveSync)
     }
 }

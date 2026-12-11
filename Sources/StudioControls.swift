@@ -311,10 +311,6 @@ struct StandbyOptionsPopover: View {
                 Toggle("Auto-connect to last light on launch", isOn: $preferences.autoConnect)
                     .toggleStyle(.switch)
                     .controlSize(.small)
-
-                Toggle("Live sync sliders (apply automatically)", isOn: $preferences.liveSync)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
             }
         }
         .padding(16)
