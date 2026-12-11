@@ -70,6 +70,26 @@ private struct MenuBarContent: View {
                     }
                 }
                 .disabled(!light.hasReading || light.isBusy || light.isEffectRunning)
+
+                Menu("Effects") {
+                    if light.isEffectRunning {
+                        Button("Stop \(light.selectedEffect.rawValue)") {
+                            light.stopEffect()
+                        }
+                        Divider()
+                    }
+                    ForEach(EffectCategory.allCases) { category in
+                        Menu(category.rawValue) {
+                            ForEach(LightEffect.allCases.filter { $0.category == category }) { effect in
+                                Button(effect.rawValue) {
+                                    light.startEffect(effect)
+                                }
+                                .disabled(!light.canRunEffect(effect))
+                            }
+                        }
+                    }
+                }
+                .disabled(!light.effectReady || (light.isBusy && !light.isEffectRunning))
             } else {
                 Button(light.isScanning ? "Scanning…" : "Scan & Connect") {
                     if light.selectedID != nil {
@@ -139,6 +159,26 @@ struct MolusApp: App {
                     }
                 }
                 .disabled(!light.isConnected || !light.hasReading || light.isBusy || light.isEffectRunning)
+
+                Menu("Effects") {
+                    if light.isEffectRunning {
+                        Button("Stop \(light.selectedEffect.rawValue)") {
+                            light.stopEffect()
+                        }
+                        Divider()
+                    }
+                    ForEach(EffectCategory.allCases) { category in
+                        Menu(category.rawValue) {
+                            ForEach(LightEffect.allCases.filter { $0.category == category }) { effect in
+                                Button(effect.rawValue) {
+                                    light.startEffect(effect)
+                                }
+                                .disabled(!light.canRunEffect(effect))
+                            }
+                        }
+                    }
+                }
+                .disabled(!light.effectReady || (light.isBusy && !light.isEffectRunning))
 
                 Divider()
 

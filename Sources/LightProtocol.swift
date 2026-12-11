@@ -68,7 +68,7 @@ enum PowerSource: Equatable {
 
 // Three little-endian 16-bit fields with 8-bit channel values were documented on the
 // FIVERAY M20C. https://github.com/kochaika/m20c-ble-api#examples
-struct LightRGB: Equatable, Codable {
+struct LightRGB: Equatable, Hashable, Codable {
     let red: Int
     let green: Int
     let blue: Int

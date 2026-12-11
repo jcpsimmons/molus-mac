@@ -29,8 +29,18 @@ struct StudioView: View {
         self.presets = light.presets
     }
 
-    /// Live preview color reflecting the active mode & settings.
+    /// Live preview color reflecting the active mode, settings, or live running effect frame.
     private var previewColor: Color {
+        if light.isEffectRunning, let frame = light.liveEffectFrame {
+            switch frame.output {
+            case .rgb(let rgb):
+                return Color(.sRGB, red: Double(rgb.red) / 255, green: Double(rgb.green) / 255, blue: Double(rgb.blue) / 255)
+            case .cct(let kelvin):
+                return Color.kelvinColor(Double(kelvin))
+            case .brightnessOnly:
+                break
+            }
+        }
         switch light.panel {
         case .white, .effects:
             return Color.kelvinColor(light.kelvin)
@@ -41,9 +51,16 @@ struct StudioView: View {
         }
     }
 
+    private var displayedBrightness: Double {
+        if light.isEffectRunning, let frame = light.liveEffectFrame {
+            return Double(frame.brightness)
+        }
+        return light.intensity
+    }
+
     private var ambientGlowOpacity: Double {
         guard light.isConnected, light.hasReading, !light.isInStandby else { return 0.0 }
-        return 0.08 + 0.14 * min(1, max(0, light.intensity / 100))
+        return 0.08 + 0.14 * min(1, max(0, displayedBrightness / 100))
     }
 
     var body: some View {
@@ -126,7 +143,7 @@ struct StudioView: View {
             HStack(alignment: .center, spacing: 12) {
                 EmitterOrb(
                     color: previewColor,
-                    brightness: light.intensity,
+                    brightness: displayedBrightness,
                     isConnected: light.isConnected,
                     isStandby: light.isInStandby
                 )

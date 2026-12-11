@@ -42,7 +42,9 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         }
     }
     @Published var selectedEffect = LightEffect.defaultEffect
+    @Published var effectSpeed: Double = 1.0
     @Published private(set) var isEffectRunning = false
+    @Published private(set) var liveEffectFrame: EffectFrame?
 
     let preferences: StandbyPreferences
     let presets: PresetStore
@@ -66,6 +68,16 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     var effectReady: Bool { isConnected && hasReading && !isInStandby }
+
+    func canRunEffect(_ effect: LightEffect) -> Bool {
+        guard effectReady else { return false }
+        switch effect.requiredMode {
+        case .none: return true
+        case .cct: return hasTemperature
+        case .rgb: return canRGB
+        case .hsi: return canColor
+        }
+    }
 
     var canApply: Bool {
         effectReady && !isBusy && !isEffectRunning && panel != .effects
@@ -152,14 +164,24 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private enum TaskKind {
         case initial, refresh, settings, dim, preset(String)
         case power(Bool), softwareStandby(Bool)
-        case effectStart, effectFrame(Int), effectEnd(Double)
+        case effectStart, effectFrame(EffectFrame), effectEnd(Double)
 
         var probing: Bool {
             switch self {
-            case .initial, .refresh: return true
+            case .initial, .refresh, .effectStart: return true
             default: return false
             }
         }
+    }
+
+    private struct EffectBaseline {
+        let brightness: Double
+        let mode: LightMode?
+        let temperature: Int?
+        let tint: Int?
+        let rgb: LightRGB?
+        let hue: Double?
+        let saturation: Double?
     }
 
     private enum EffectExit { case restore, dim, disconnect, standby }
@@ -184,9 +206,12 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private var task: TaskKind?
     private var scheduledAdvance: DispatchWorkItem?
     private var effectTick: DispatchWorkItem?
-    private var effectBaseline: Double?
+    private var effectBaseline: EffectBaseline?
     private var effectBegan = Date()
     private var effectExit: EffectExit?
+    private var effectAppliedMode: LightMode?
+    private var lastEffectFrame: EffectFrame?
+    private var effectMutatedColorOrMode = false
     private var quitHandler: (() -> Void)?
     private var userDisconnected = false
     private var suppressPanelRefresh = false
@@ -712,10 +737,26 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         }
     }
 
-    func startEffect() {
-        guard effectReady, task == nil, !isEffectRunning else { return }
+    func startEffect(_ effect: LightEffect? = nil) {
+        if let effect { selectedEffect = effect }
+        guard canRunEffect(selectedEffect) else { return }
+        if isEffectRunning {
+            // Switch smoothly to the new effect while preserving the original pre-effect baseline.
+            effectTick?.cancel()
+            effectTick = nil
+            effectBegan = Date()
+            effectAppliedMode = nil
+            lastEffectFrame = nil
+            status = selectedEffect.rawValue + " is running."
+            if task == nil { scheduleEffectFrame(immediate: true) }
+            return
+        }
+        guard task == nil else { return }
         isEffectRunning = true
-        begin(.effectStart, [.read(.brightness)], "Reading the effect’s starting brightness…")
+        effectAppliedMode = nil
+        lastEffectFrame = nil
+        effectMutatedColorOrMode = false
+        begin(.effectStart, [.read(.brightness), .read(.deviceMode)], "Preparing \(selectedEffect.rawValue)…")
     }
 
     func stopEffect() { endEffect(.restore) }
@@ -728,43 +769,115 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         if task == nil { restoreEffect() }
     }
 
+    private func restorationOperations(for baseline: EffectBaseline, brightness targetBrightness: Double) -> [LampOperation] {
+        var ops: [LampOperation] = []
+        if effectMutatedColorOrMode {
+            let restoreMode = baseline.mode ?? .cct
+            switch restoreMode {
+            case .cct:
+                if let k = baseline.temperature { ops.append(.write(.temperature, k)) }
+                ops.append(.mode(.cct, targetBrightness))
+                ops.append(.preciseBrightness(targetBrightness))
+                if let t = baseline.tint { ops.append(.write(.tint, t)) }
+            case .rgb:
+                if let rgb = baseline.rgb, rgb.isValid { ops.append(.rgb(rgb)) }
+                ops.append(.mode(.rgb, targetBrightness))
+                ops.append(.preciseBrightness(targetBrightness))
+            case .hsi:
+                if let s = baseline.saturation { ops.append(.write(.saturation, Int(s.rounded()))) }
+                if let h = baseline.hue { ops.append(.write(.hue, Int(h.rounded()))) }
+                ops.append(.mode(.hsi, targetBrightness))
+                ops.append(.preciseBrightness(targetBrightness))
+            }
+        } else {
+            ops.append(.preciseBrightness(targetBrightness))
+        }
+        return ops
+    }
+
     private func restoreEffect() {
         guard let action = effectExit else { return }
         if action == .standby {
             let baseline = effectBaseline
+            let opsPrefix = baseline.map { restorationOperations(for: $0, brightness: $0.brightness) } ?? []
             clearEffect()
             if powerEnabled != nil {
-                var ops: [LampOperation] = []
-                if let baseline { ops.append(.preciseBrightness(baseline)) }
-                ops += [.write(.power, 0), .read(.power)]
-                begin(.power(false), ops, "Stopping effect and entering standby…")
+                begin(.power(false), opsPrefix + [.write(.power, 0), .read(.power)],
+                      "Stopping effect and entering standby…")
             } else {
-                if let baseline, baseline > 0 { preStandbyBrightness = baseline }
+                if let b = baseline?.brightness, b > 0 { preStandbyBrightness = b }
                 begin(.softwareStandby(true), [.preciseBrightness(0), .read(.brightness)],
                       "Stopping effect and entering standby…")
             }
             return
         }
-        guard let baseline = effectBaseline else { return }
-        let desired = action == .dim ? 10.0 : baseline
-        begin(.effectEnd(desired), [.preciseBrightness(desired), .read(.brightness)],
-              action == .dim ? "Stopping the effect at 10%…" : "Restoring the starting brightness…")
+        guard let baseline = effectBaseline else { clearEffect(); finishQuitIfNeeded(); return }
+        let desired = action == .dim ? 10.0 : baseline.brightness
+        var ops = restorationOperations(for: baseline, brightness: desired)
+        ops.append(.read(.brightness))
+        if effectMutatedColorOrMode {
+            if actual.modeUsesDeviceQuery { ops.append(.read(.deviceMode)) }
+            if baseline.temperature != nil { ops.append(.read(.temperature)) }
+            if baseline.rgb != nil { ops.append(.read(.rgb)) }
+        }
+        begin(.effectEnd(desired), ops,
+              action == .dim ? "Stopping effect at 10%…" : "Restoring original lighting…")
     }
 
-    private func scheduleEffectFrame() {
+    private func scheduleEffectFrame(immediate: Bool = false) {
         guard isEffectRunning else { return }
         if effectExit != nil { restoreEffect(); return }
+        let delay = immediate ? 0.02 : max(0.18, selectedEffect.tickInterval / max(0.5, effectSpeed))
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.task == nil, let level = self.effectBaseline else { return }
-            let next = self.selectedEffect.brightness(at: Date().timeIntervalSince(self.effectBegan), ceiling: Int(level))
-            if let current = self.actual.brightness, abs(current - Double(next)) < 0.05 {
+            guard let self, self.isEffectRunning, self.task == nil, let baseline = self.effectBaseline else { return }
+            if self.effectExit != nil { self.restoreEffect(); return }
+            let elapsed = Date().timeIntervalSince(self.effectBegan) * self.effectSpeed
+            let frame = self.selectedEffect.frame(at: elapsed, ceiling: Int(baseline.brightness.rounded()))
+            self.liveEffectFrame = frame
+
+            var ops: [LampOperation] = []
+            let targetMode = frame.output.requiredMode
+            let needsModeSwitch = targetMode != nil && self.effectAppliedMode != targetMode
+
+            switch frame.output {
+            case .brightnessOnly:
+                if self.lastEffectFrame?.brightness != frame.brightness {
+                    ops.append(.write(.brightness, frame.brightness))
+                }
+            case .cct(let kelvin):
+                self.effectMutatedColorOrMode = true
+                if needsModeSwitch || self.lastEffectFrame?.output != .cct(kelvin: kelvin) {
+                    ops.append(.write(.temperature, kelvin))
+                }
+                if needsModeSwitch {
+                    ops.append(.mode(.cct, Double(frame.brightness)))
+                    ops.append(.write(.brightness, frame.brightness))
+                    self.effectAppliedMode = .cct
+                } else if self.lastEffectFrame?.brightness != frame.brightness {
+                    ops.append(.write(.brightness, frame.brightness))
+                }
+            case .rgb(let rgb):
+                self.effectMutatedColorOrMode = true
+                if needsModeSwitch || self.lastEffectFrame?.output != .rgb(rgb) {
+                    ops.append(.rgb(rgb))
+                }
+                if needsModeSwitch {
+                    ops.append(.mode(.rgb, Double(frame.brightness)))
+                    ops.append(.write(.brightness, frame.brightness))
+                    self.effectAppliedMode = .rgb
+                } else if self.lastEffectFrame?.brightness != frame.brightness {
+                    ops.append(.write(.brightness, frame.brightness))
+                }
+            }
+
+            if ops.isEmpty {
                 self.scheduleEffectFrame()
             } else {
-                self.begin(.effectFrame(next), [.write(.brightness, next), .read(.brightness)], self.selectedEffect.rawValue + " is running.")
+                self.begin(.effectFrame(frame), ops, self.selectedEffect.rawValue + " is running.")
             }
         }
         effectTick = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func clearEffect() {
@@ -772,6 +885,10 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         effectTick = nil
         effectExit = nil
         effectBaseline = nil
+        effectAppliedMode = nil
+        lastEffectFrame = nil
+        effectMutatedColorOrMode = false
+        liveEffectFrame = nil
         isEffectRunning = false
     }
 
@@ -901,6 +1018,9 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private func advanceIfReady() {
         guard ack, let operation = active else { return }
         var delay = 0.13
+        if case .effectFrame = task {
+            delay = 0.095
+        }
         if case .read = operation {
             guard let reply, record(reply.value) else { return }
             delay = 0.025
@@ -1032,23 +1152,31 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             resetAutoStandbyTimer()
             finishQuitIfNeeded()
         case .effectStart:
-            guard let baseline = actual.brightness else { clearEffect(); finishQuitIfNeeded(); return }
-            effectBaseline = baseline
+            guard let brightness = actual.brightness else { clearEffect(); finishQuitIfNeeded(); return }
+            effectBaseline = EffectBaseline(
+                brightness: brightness,
+                mode: actual.mode ?? actual.lastRequestedMode,
+                temperature: actual.temperature,
+                tint: actual.tint,
+                rgb: actual.rgb,
+                hue: actual.hue,
+                saturation: actual.saturation
+            )
             effectBegan = Date()
             status = selectedEffect.rawValue + " is running."
-            scheduleEffectFrame()
-        case .effectFrame(let expected):
-            if let value = actual.brightness, abs(value - Double(expected)) < 0.05 {
-                scheduleEffectFrame()
-            } else {
-                if effectExit == nil { effectExit = .restore }
+            scheduleEffectFrame(immediate: true)
+        case .effectFrame(let frame):
+            lastEffectFrame = frame
+            if effectExit != nil {
                 restoreEffect()
+            } else {
+                scheduleEffectFrame()
             }
         case .effectEnd(let expected):
             let action = effectExit
             let confirmed = actual.brightness.map { abs($0 - expected) < 0.05 } ?? false
             clearEffect()
-            status = confirmed ? "Effect stopped at " + expected.formatted() + "%." : "Effect stopped. Fixture reported a different brightness."
+            status = confirmed ? "Effect stopped · restored to " + expected.formatted() + "%." : "Effect stopped. Showing fixture readings."
             resetAutoStandbyTimer()
             if action == .disconnect { finish(status + " Disconnected.") }
             else { finishQuitIfNeeded() }

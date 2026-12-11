@@ -27,7 +27,7 @@ The build script creates a locally signed app bundle (including the custom app i
 | **White** | Adjust 2,500–10,000 K color temperature on a blackbody spectrum slider with quick Kelvin pills (`2700K`–`6500K`) and green–magenta tint (`-10` to `+10`). |
 | **HSI** | Choose hue (`0–360°`) on a spectrum slider, saturation (`0–100%`), quick studio color dots, or the macOS color picker. |
 | **RGB** | Enter a six-digit hex color such as `#FF7A1A`, use the color picker, or dial individual red, green, and blue channels (`0–255`). |
-| **Effects** | Run **Breathe**, **Candlelight**, or **Slow fade** locally from the Mac under the captured brightness ceiling. **Stop effect** restores the exact starting brightness. |
+| **Effects (23)** | Run 23 Mac-driven lighting effects across **Ambient** (Breathe, Candlelight, Slow fade, Fireplace, Campfire, Heartbeat), **Cinema** (Lightning, TV Glow, Paparazzi, Bad Bulb, Welding Arc, Fireworks), **Color** (Aurora, Cyberpunk, Lava Lamp, Ocean Swell, Sunset Drift, Spectrum), and **Sci-Fi & Alert** (Police, Ambulance, Red Alert, Party Strobe, Warp Core) with `0.5×`–`2×` speed control and live hot-swapping. **Stop** restores your exact pre-effect mode, color, and brightness. |
 | **Menu Bar Remote** | Quick bulb icon in the macOS menu bar showing live state, **Standby / Wake**, quick brightness steps, and all presets without opening the main window. |
 
 By default, dragging sliders stages changes until you click **Apply to light** (`⌘↩`). Toggle **Live** in the footer (or in Standby Options) for debounced instant slider updates.
