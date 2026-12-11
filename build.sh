@@ -9,8 +9,11 @@ trap 'rm -rf "$stage"' EXIT
 
 name='MOLUS Remote.app'
 app="$stage/$name"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Resources/Info.plist "$app/Contents/Info.plist"
+if [[ -f Resources/AppIcon.icns ]]; then
+    cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+fi
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 
 xcrun --sdk macosx swiftc -parse-as-library -O -swift-version 5 \

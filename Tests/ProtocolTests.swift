@@ -67,7 +67,31 @@ struct ProtocolTests {
         precondition(recovered.count == 1 && recovered[0].value == .model("PLX110"))
         testColorAndPower()
         testRGB()
+        testDeviceCommonAndFirmware()
         print("Light protocol tests passed.")
+    }
+
+    static func testDeviceCommonAndFirmware() {
+        var parser = LightReplyParser()
+        // Real hardware captures from MOLUS X100 RGB (PLX110, firmware 1.6.0):
+        precondition(LightProtocol.query(.firmware, sequence: 5) == bytes("243c0600000105000180adb4"))
+        let fwReply = parser.append(bytes("243c0c00010005000180312e362e30003d13"))
+        precondition(fwReply.count == 1 && fwReply[0].value == .firmware("1.6.0"))
+
+        precondition(LightProtocol.query(.battery, sequence: 15, deviceID: 0) == bytes("243c080000010f0001120000d526"))
+        let dcReply = parser.append(bytes("243c090001000f0001120000655701"))
+        precondition(dcReply.count == 1 && dcReply[0].value == .battery(.externalPower) && dcReply[0].targetID == 0)
+
+        precondition(LightProtocol.query(.deviceMode, sequence: 17, deviceID: 0) == bytes("243c080000011100031200009a51"))
+        let modeReply = parser.append(bytes("243c0900010011000312000001056c"))
+        precondition(modeReply.count == 1 && modeReply[0].value == .deviceMode(.cct) && modeReply[0].targetID == 0)
+
+        // Real hardware standby echo (rw=1) must be ignored by read reply decoder, while rw=0 reply decodes.
+        precondition(parser.append(bytes("243c0a0001000400081000000100015a")).isEmpty)
+        let standbyReply = parser.append(bytes("243c0a0001000500081000000000e32e"))
+        precondition(standbyReply.count == 1 && standbyReply[0].value == .power(false))
+        let awakeReply = parser.append(bytes("243c0a0001000900081000000001752f"))
+        precondition(awakeReply.count == 1 && awakeReply[0].value == .power(true))
     }
 
     static func testRGB() {

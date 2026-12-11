@@ -1,6 +1,6 @@
 # MOLUS Remote
 
-A native macOS Bluetooth controller for the ZHIYUN MOLUS X100 RGB (PLX110). Adjust white light, enter an RGB hex color, or run a brightness effect from your Mac.
+A native macOS Bluetooth studio controller for the ZHIYUN MOLUS X100 RGB (PLX110). Control white temperature, tint, HSI, RGB hex color, presets, brightness effects, and hardware standby from a dedicated studio window or the macOS menu bar.
 
 ## Build and connect
 
@@ -11,32 +11,39 @@ bash build.sh
 open "build/MOLUS Remote.app"
 ```
 
-1. Power on the light near the Mac and close any other active controller.
+1. Power on the light near the Mac and close any other active controller (such as ZY Vega).
 2. Open MOLUS Remote and allow Bluetooth access when macOS asks.
-3. Choose the light and click **Connect**. The app reads the fixture before enabling its controls.
+3. On subsequent launches, MOLUS Remote automatically reconnects to your last light (configurable in Standby & Power Options).
 
-When upgrading, quit the earlier version and open the new build. The build script creates a locally signed app for the current Mac’s architecture.
+The build script creates a locally signed app bundle (including the custom app icon) for the current Mac’s architecture.
 
 ## Controls
 
 | Control | What it does |
 | --- | --- |
-| **RGB** | Enter a six-digit color such as `#FF8000`, use the color picker, or set each red, green, and blue channel from 0 to 255. Click **Apply to light** to select the fixture’s RGB mode. Global brightness is separate. |
-| **HSI** | Choose a hue from 0–360° and saturation from 0–100%. The intensity slider sets the overall brightness. Click **Apply to light** to activate HSI mode. |
-| **White** | Adjust the 2,500–10,000 K white temperature. Green–magenta tint appears when the light reports support. Click **Apply to light** to return from color to white. |
-| **10% brightness** | Set brightness immediately in the current color mode. During a Mac-generated effect this stops the effect at 10%. **Standby** and **Wake** appear when the fixture reports its power state. |
-| **Effects** | Run **Breathe**, **Candlelight**, or **Slow fade**. The Mac varies brightness under the level read at startup. **Stop effect** restores that level, including fractions of a percent. Keep the app connected while the effect runs. |
+| **Standby / Wake** (`⇧⌘P`) | Always-visible power toggle in the header and menu bar. Uses the fixture’s native hardware standby (`0x1008`), keeping Bluetooth connected and preserving your brightness and color mode for instant wake. Falls back to 0% brightness dimming if a fixture omits `0x1008`. |
+| **Standby Options** | Configure **Standby when Mac sleeps or locks**, optional **Wake when Mac unlocks**, **Enter standby on app quit**, **Auto-standby timer** (`15 min` – `2 hours`), **Auto-connect**, and **Live slider sync**. |
+| **Presets** | One-click built-in studio presets (**Studio Key**, **Warm Desk**, **Low Fill**, **Full Daylight**, **Amber Rim**, **Cyber Teal**) plus **Save Current** to store custom presets (right-click a custom preset to delete). Clicking a preset automatically wakes the light if it is in standby. |
+| **White** | Adjust 2,500–10,000 K color temperature on a blackbody spectrum slider with quick Kelvin pills (`2700K`–`6500K`) and green–magenta tint (`-10` to `+10`). |
+| **HSI** | Choose hue (`0–360°`) on a spectrum slider, saturation (`0–100%`), quick studio color dots, or the macOS color picker. |
+| **RGB** | Enter a six-digit hex color such as `#FF7A1A`, use the color picker, or dial individual red, green, and blue channels (`0–255`). |
+| **Effects** | Run **Breathe**, **Candlelight**, or **Slow fade** locally from the Mac under the captured brightness ceiling. **Stop effect** restores the exact starting brightness. |
+| **Menu Bar Remote** | Quick bulb icon in the macOS menu bar showing live state, **Standby / Wake**, quick brightness steps, and all presets without opening the main window. |
 
-Opening a tab or editing a color leaves the light at its current setting. **Apply to light** sends the selected values and reads them back. If the firmware omits the active mode, the app reports which channel values it could confirm. A broken connection can leave an effect at its last level. Reconnect to check the fixture.
+By default, dragging sliders stages changes until you click **Apply to light** (`⌘↩`). Toggle **Live** in the footer (or in Standby Options) for debounced instant slider updates.
 
-The X100 RGB also has 18 built-in FX and a music-reactive mode. For those, press the fixture’s **SELECT** dial until **FX** or **MUSIC** appears. The Mac’s three effects run locally. [X100 RGB specifications](https://www.zhiyun-tech.com/en/product/param/1077) · [Fixture manual](https://zhiyun-website-shenzhen.oss-cn-shenzhen.aliyuncs.com/instruction/20250428/1745827211348-TwkXfXAY.pdf#page=25)
+The X100 RGB also has 18 built-in FX and a music-reactive mode accessible from the fixture’s **SELECT** dial. [X100 RGB specifications](https://www.zhiyun-tech.com/en/product/param/1077) · [Fixture manual](https://zhiyun-website-shenzhen.oss-cn-shenzhen.aliyuncs.com/instruction/20250428/1745827211348-TwkXfXAY.pdf#page=25)
 
-## Compatibility
+## Hardware protocol verification
 
-The app checks the selected fixture’s model and ZHIYUN FEE9 service. Each tab queries its own settings. RGB controls require three valid channel readings. HSI requires both hue and saturation. If RGB readback is unavailable, try **HSI**. If the scan is empty, check **System Settings › Privacy & Security › Bluetooth** and scan again.
+Verified directly against a physical ZHIYUN MOLUS X100 RGB (`PLX110`, firmware `1.6.0`) over BLE GATT service `FEE9`:
 
-The packet tests cover public G60 and FIVERAY M20C protocol captures plus synthetic boundary cases. The M20C documents the 0–255 channel encoding. Color, tint, power, and effects still need physical verification across X100 RGB firmware versions. [Lighttime protocol](https://github.com/aaditagrawal/zhiyun-light-control/blob/main/docs/api-contract.md) · [VegaBar command layouts](https://github.com/dasmart/VegaBar/blob/main/PROTOCOL.md) · [M20C RGB packets](https://github.com/kochaika/m20c-ble-api#examples)
+- Hardware standby (`0x1008`): `0` enters standby while preserving brightness and keeping BLE connected; `1` wakes the fixture.
+- Active mode query (`0x1203`), battery / external DC power status (`0x1201`), and firmware version (`0x8001`).
+- Brightness (`0x1001`), CCT (`0x1002`), RGB (`0x1003`), Hue (`0x1004`), Saturation (`0x1005`), Tint (`0x1006`), and mode switch (`0x100B` followed by explicit brightness confirmation).
+
+Reference documentation: [Lighttime protocol](https://github.com/aaditagrawal/zhiyun-light-control/blob/main/docs/api-contract.md) · [VegaBar command layouts](https://github.com/dasmart/VegaBar/blob/main/PROTOCOL.md) · [M20C RGB packets](https://github.com/kochaika/m20c-ble-api#examples)
 
 ## Tests
 
-Run `bash test.sh` to check packet encoding and parsing, mode changes, readback comparisons, and effect brightness limits. These tests run without a nearby light.
+Run `bash test.sh` to verify packet encoding/decoding (including `PLX110` hardware captures), mode/readback plans, effect brightness bounds, and preset/standby preference persistence. These tests run offline without a nearby light.

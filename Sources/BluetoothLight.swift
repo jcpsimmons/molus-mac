@@ -1,8 +1,9 @@
+import AppKit
 import Combine
 import CoreBluetooth
 import Foundation
 
-struct LightDevice: Identifiable {
+struct LightDevice: Identifiable, Equatable {
     let id: UUID
     let name: String
 }
@@ -28,15 +29,119 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     @Published private(set) var canColor = false
     @Published private(set) var canTint = false
     @Published private(set) var powerEnabled: Bool?
+    @Published private(set) var isSoftwareStandby = false
+    @Published private(set) var activeMode: LightMode?
+    @Published private(set) var powerSource: PowerSource?
+    @Published private(set) var firmwareVersion: String?
+    @Published private(set) var standbyCountdownRemaining: TimeInterval?
     @Published var panel: LightPanel = .white {
-        didSet { if oldValue != panel { refreshPanel() } }
+        didSet {
+            if oldValue != panel && !suppressPanelRefresh {
+                refreshPanel()
+            }
+        }
     }
     @Published var selectedEffect = LightEffect.defaultEffect
     @Published private(set) var isEffectRunning = false
-    var effectReady: Bool { isConnected && hasReading && powerEnabled != false }
+
+    let preferences: StandbyPreferences
+    let presets: PresetStore
+
+    var isInStandby: Bool {
+        if let powerEnabled { return !powerEnabled }
+        return isSoftwareStandby
+    }
+
+    var canStandby: Bool {
+        isConnected && hasReading
+    }
+
+    var usesHardwareStandby: Bool {
+        powerEnabled != nil
+    }
+
+    var connectedDeviceName: String? {
+        guard let id = peer?.identifier ?? selectedID else { return nil }
+        return devices.first(where: { $0.id == id })?.name
+    }
+
+    var effectReady: Bool { isConnected && hasReading && !isInStandby }
+
     var canApply: Bool {
         effectReady && !isBusy && !isEffectRunning && panel != .effects
             && (panel != .color || canColor) && (panel != .rgb || canRGB)
+    }
+
+    var hasUnappliedChanges: Bool {
+        guard canApply else { return false }
+        let color = LightRGB(red: Int(red.rounded()), green: Int(green.rounded()), blue: Int(blue.rounded()))
+        let draft = LampDraft(brightness: intensity, temperature: kelvin, hue: hue, saturation: saturation, tint: tint, rgb: color)
+        return !LampChange.settings(panel: panel, actual: actual, draft: draft).operations.isEmpty
+    }
+
+    var liveSummary: String {
+        guard isConnected else { return "Disconnected" }
+        guard hasReading else { return "Reading fixture…" }
+        if isInStandby {
+            let saved = Int((actual.brightness ?? preStandbyBrightness ?? intensity).rounded())
+            return "Standby · \(saved)% saved"
+        }
+        let pct = "\(Int((actual.brightness ?? intensity).rounded()))%"
+        switch activeMode ?? inferredMode {
+        case .cct:
+            let k = (actual.temperature ?? Int(kelvin.rounded())).formatted(.number) + " K"
+            return "White · \(k) · \(pct)"
+        case .rgb:
+            let hex = (actual.rgb ?? LightRGB(red: Int(red.rounded()), green: Int(green.rounded()), blue: Int(blue.rounded()))).hexString
+            return "RGB · \(hex) · \(pct)"
+        case .hsi:
+            let h = Int((actual.hue ?? hue).rounded())
+            let s = Int((actual.saturation ?? saturation).rounded())
+            return "HSI · \(h)° \(s)% · \(pct)"
+        }
+    }
+
+    private var inferredMode: LightMode {
+        switch panel {
+        case .white, .effects: return .cct
+        case .color: return .hsi
+        case .rgb: return .rgb
+        }
+    }
+
+    func matchesPreset(_ preset: LightPreset) -> Bool {
+        guard isConnected, hasReading, !isInStandby else { return false }
+        let actualBrightness = actual.brightness ?? intensity
+        guard abs(actualBrightness - preset.payload.brightness) <= 1.0 else { return false }
+        switch preset.payload {
+        case .white(let k, let t, _):
+            let modeOK = activeMode == nil || activeMode == .cct
+            let tintOK = actual.tint == nil || actual.tint == t
+            return modeOK && actual.temperature == k && tintOK
+        case .rgb(let rgb, _):
+            let modeOK = activeMode == nil || activeMode == .rgb
+            return modeOK && actual.rgb == rgb
+        case .hsi(let h, let s, _):
+            let modeOK = activeMode == nil || activeMode == .hsi
+            guard let ah = actual.hue, let aSat = actual.saturation else { return false }
+            let d = abs(ah - h).truncatingRemainder(dividingBy: 360)
+            return modeOK && min(d, 360 - d) <= 1.5 && abs(aSat - s) <= 1.5
+        }
+    }
+
+    func currentPayloadForPreset() -> PresetPayload {
+        switch panel {
+        case .white, .effects:
+            let k = Int((kelvin / 100).rounded()) * 100
+            return .white(kelvin: min(10000, max(2500, k)),
+                          tint: canTint ? Int(tint.rounded()) : 0,
+                          brightness: intensity.rounded())
+        case .rgb:
+            return .rgb(LightRGB(red: Int(red.rounded()), green: Int(green.rounded()), blue: Int(blue.rounded())),
+                        brightness: intensity.rounded())
+        case .color:
+            return .hsi(hue: hue.rounded(), saturation: saturation.rounded(), brightness: intensity.rounded())
+        }
     }
 
     private static let service = CBUUID(string: "FEE9")
@@ -45,7 +150,10 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private static let meshServices = [CBUUID(string: "1827"), CBUUID(string: "1828")]
 
     private enum TaskKind {
-        case initial, refresh, settings, dim, power(Bool), effectStart, effectFrame(Int), effectEnd(Double)
+        case initial, refresh, settings, dim, preset(String)
+        case power(Bool), softwareStandby(Bool)
+        case effectStart, effectFrame(Int), effectEnd(Double)
+
         var probing: Bool {
             switch self {
             case .initial, .refresh: return true
@@ -53,7 +161,8 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             }
         }
     }
-    private enum EffectExit { case restore, dim, disconnect }
+
+    private enum EffectExit { case restore, dim, disconnect, standby }
 
     private var central: CBCentralManager!
     private var candidates: [UUID: CBPeripheral] = [:]
@@ -79,10 +188,109 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private var effectBegan = Date()
     private var effectExit: EffectExit?
     private var quitHandler: (() -> Void)?
+    private var userDisconnected = false
+    private var suppressPanelRefresh = false
+    private var preStandbyBrightness: Double?
+    private var standbyTriggeredBySleep = false
+    private var autoStandbyDeadline: Date?
+    private var autoStandbyTimer: Timer?
+    private var liveSyncWork: DispatchWorkItem?
+    private var cancellables: Set<AnyCancellable> = []
 
-    override init() {
+    init(preferences: StandbyPreferences = StandbyPreferences(),
+         presets: PresetStore = PresetStore(),
+         startBluetooth: Bool = true) {
+        self.preferences = preferences
+        self.presets = presets
         super.init()
-        central = CBCentralManager(delegate: self, queue: .main)
+        observeSystemPowerEvents()
+        observePreferences()
+        if startBluetooth {
+            central = CBCentralManager(delegate: self, queue: .main)
+        }
+    }
+
+    deinit {
+        autoStandbyTimer?.invalidate()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    private func observePreferences() {
+        preferences.$autoStandby
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.resetAutoStandbyTimer() }
+            .store(in: &cancellables)
+    }
+
+    private func observeSystemPowerEvents() {
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(self, selector: #selector(handleSystemSleepOrLock),
+                       name: NSWorkspace.willSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(handleSystemWakeOrUnlock),
+                       name: NSWorkspace.didWakeNotification, object: nil)
+
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(self, selector: #selector(handleSystemSleepOrLock),
+                        name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        dnc.addObserver(self, selector: #selector(handleSystemWakeOrUnlock),
+                        name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+    }
+
+    @objc private func handleSystemSleepOrLock() {
+        guard preferences.standbyOnSleep, isConnected, hasReading, !isInStandby else { return }
+        standbyTriggeredBySleep = true
+        enterStandby(reason: "Auto-standby on Mac sleep/lock…")
+    }
+
+    @objc private func handleSystemWakeOrUnlock() {
+        guard preferences.standbyOnSleep, preferences.wakeOnUnlock, standbyTriggeredBySleep else { return }
+        standbyTriggeredBySleep = false
+        if isConnected && isInStandby {
+            wakeFromStandby()
+        }
+    }
+
+    func scheduleLiveSyncIfEnabled() {
+        guard preferences.liveSync, canApply else { return }
+        liveSyncWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.preferences.liveSync, self.canApply, self.task == nil else { return }
+            self.apply()
+        }
+        liveSyncWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+    }
+
+    func resetAutoStandbyTimer() {
+        autoStandbyTimer?.invalidate()
+        autoStandbyTimer = nil
+        guard isConnected, hasReading, !isInStandby, let seconds = preferences.autoStandby.seconds else {
+            autoStandbyDeadline = nil
+            standbyCountdownRemaining = nil
+            return
+        }
+        let deadline = Date().addingTimeInterval(seconds)
+        autoStandbyDeadline = deadline
+        standbyCountdownRemaining = seconds
+        autoStandbyTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard self.isConnected, self.hasReading, !self.isInStandby,
+                  let deadline = self.autoStandbyDeadline else {
+                self.resetAutoStandbyTimer()
+                return
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                self.autoStandbyTimer?.invalidate()
+                self.autoStandbyTimer = nil
+                self.autoStandbyDeadline = nil
+                self.standbyCountdownRemaining = nil
+                self.enterStandby(reason: "Auto-standby timer elapsed…")
+            } else {
+                self.standbyCountdownRemaining = remaining
+            }
+        }
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -105,7 +313,8 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     func scan() {
-        guard central.state == .poweredOn, peer == nil, !isScanning else { return }
+        guard let central, central.state == .poweredOn, peer == nil, !isScanning else { return }
+        userDisconnected = false
         selectedID = nil
         devices.removeAll()
         candidates.removeAll()
@@ -118,9 +327,11 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.stopScan()
-            self.status = self.devices.isEmpty
-                ? "No light found. Keep it on and nearby, close ZY Vega if connected, then scan again."
-                : "Choose your light and connect to read its settings."
+            if self.peer == nil {
+                self.status = self.devices.isEmpty
+                    ? "No light found. Keep it on and nearby, close ZY Vega if connected, then scan again."
+                    : "Choose your light and connect to read its settings."
+            }
         }
         scanTimeout = timer
         DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timer)
@@ -129,7 +340,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private func stopScan() {
         scanTimeout?.cancel()
         scanTimeout = nil
-        if isScanning && central.state == .poweredOn { central.stopScan() }
+        if isScanning && central?.state == .poweredOn { central.stopScan() }
         isScanning = false
     }
 
@@ -146,7 +357,8 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             + Array((advertisement[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data] ?? [:]).keys)
         let manufacturer = advertisement[CBAdvertisementDataManufacturerDataKey] as? Data
         let named = upper.contains("ZHIYUN") || upper.contains("MOLUS")
-            || upper.contains("X100") || upper.range(of: #"^PL[A-Z]?[0-9]{3}"#, options: .regularExpression) != nil
+            || upper.contains("X100") || upper.contains("X110")
+            || upper.range(of: #"^PL[A-Z]?[0-9]{3}"#, options: .regularExpression) != nil
         guard connected || named || manufacturer?.prefix(2) == Data([0x05, 0x09])
                 || services.contains(Self.service) || services.contains(where: Self.meshServices.contains) else { return }
         let id = peripheral.identifier
@@ -156,40 +368,113 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             if devices[index].name != label { devices[index] = LightDevice(id: id, name: label) }
         } else {
             devices.append(LightDevice(id: id, name: label))
-            if devices.count == 1 { selectedID = id }
+            if devices.count == 1 || preferences.lastDeviceID == id {
+                selectedID = id
+            }
             status = "Choose your light and connect to read its settings."
+            if preferences.autoConnect && !userDisconnected && peer == nil && !isBusy {
+                let isRemembered = preferences.lastDeviceID == id
+                let isOnlyNamed = preferences.lastDeviceID == nil && named && devices.count == 1
+                if isRemembered || isOnlyNamed {
+                    selectedID = id
+                    connect()
+                }
+            }
         }
     }
 
     func connect() {
-        guard central.state == .poweredOn, peer == nil, let id = selectedID,
+        guard let central, central.state == .poweredOn, peer == nil, let id = selectedID,
               let device = candidates[id] else { return }
+        userDisconnected = false
         stopScan()
         peer = device
         device.delegate = self
         isBusy = true
-        status = "Connecting to the selected light…"
+        status = "Connecting to \(devices.first(where: { $0.id == id })?.name ?? "light")…"
         armTimeout("Connection timed out. Close other light controllers and try again.", seconds: 12)
         central.connect(device)
     }
 
     func disconnect() {
+        userDisconnected = true
         if isEffectRunning { endEffect(.disconnect) }
         else { finish("Disconnected.") }
     }
 
-    func restoreBeforeQuit(_ completion: @escaping () -> Void) {
-        quitHandler = completion
-        endEffect(.restore)
+    func prepareForQuit(_ completion: @escaping () -> Void) {
+        if preferences.standbyOnQuit && isConnected && hasReading && !isInStandby {
+            quitHandler = completion
+            enterStandby(reason: "Putting light in standby before quit…")
+            return
+        }
+        if isEffectRunning {
+            quitHandler = completion
+            endEffect(.restore)
+            return
+        }
+        completion()
+    }
+
+    func applyPreviewState(deviceName: String, connected: Bool, standby: Bool, panel: LightPanel,
+                           brightness: Double, kelvin: Int, tint: Int, hue: Double, saturation: Double,
+                           rgb: LightRGB, firmware: String?, powerSource: PowerSource?, status: String) {
+        let id = UUID()
+        self.devices = [LightDevice(id: id, name: deviceName)]
+        self.selectedID = id
+        self.isConnected = connected
+        self.hasReading = connected
+        self.hasTemperature = connected
+        self.canColor = connected
+        self.canRGB = connected
+        self.canTint = connected
+        self.powerEnabled = connected ? !standby : nil
+        self.intensity = brightness
+        self.kelvin = Double(kelvin)
+        self.tint = Double(tint)
+        self.hue = hue
+        self.saturation = saturation
+        self.red = Double(rgb.red)
+        self.green = Double(rgb.green)
+        self.blue = Double(rgb.blue)
+        self.firmwareVersion = firmware
+        self.powerSource = powerSource
+        self.status = status
+        let mode: LightMode = panel == .rgb ? .rgb : (panel == .color ? .hsi : .cct)
+        self.activeMode = connected ? mode : nil
+        self.actual = LampSnapshot(
+            brightness: connected ? brightness : nil,
+            temperature: connected ? kelvin : nil,
+            hue: connected ? hue : nil,
+            saturation: connected ? saturation : nil,
+            tint: connected ? tint : nil,
+            mode: connected ? mode : nil,
+            modeUsesDeviceQuery: true,
+            power: connected ? !standby : nil,
+            battery: powerSource,
+            firmware: firmware,
+            rgb: connected ? rgb : nil
+        )
+        suppressPanelRefresh = true
+        self.panel = panel
+        suppressPanelRefresh = false
     }
 
     private func finish(_ message: String) {
         timeout?.cancel()
         timeout = nil
+        liveSyncWork?.cancel()
+        liveSyncWork = nil
+        autoStandbyTimer?.invalidate()
+        autoStandbyTimer = nil
+        autoStandbyDeadline = nil
+        standbyCountdownRemaining = nil
         let old = peer
         peer = nil
         old?.delegate = nil
-        if let old, central.state == .poweredOn, old.state != .disconnected { central.cancelPeripheralConnection(old) }
+        if let old, central?.state == .poweredOn, old.state != .disconnected {
+            central.cancelPeripheralConnection(old)
+        }
         writer = nil
         receiver = nil
         parser = LightReplyParser()
@@ -208,6 +493,11 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         canRGB = false
         canTint = false
         powerEnabled = nil
+        isSoftwareStandby = false
+        preStandbyBrightness = nil
+        activeMode = nil
+        powerSource = nil
+        firmwareVersion = nil
         hasReading = false
         hasTemperature = false
         isConnected = false
@@ -218,6 +508,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard peer === peripheral else { return }
+        preferences.lastDeviceID = peripheral.identifier
         isConnected = true
         status = "Checking the light’s Bluetooth service…"
         armTimeout("The light did not finish Bluetooth discovery.")
@@ -260,17 +551,19 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         guard peer === peripheral, characteristic === receiver else { return }
         guard error == nil, characteristic.isNotifying else { finish("Could not subscribe to the light’s replies."); return }
         guard task == nil, !hasReading else { return }
-        var probes = probeCommands(for: panel)
-        if panel == .white { probes += [.rgb, .hue, .saturation] }
-        begin(.initial, [.read(.info), .read(.deviceID)] + probes.map(LampOperation.read),
-              "Reading the light’s settings…")
+        let initialReads: [LightCommand] = [
+            .info, .deviceID, .firmware, .battery,
+            .power, .deviceMode, .brightness, .temperature, .tint,
+            .rgb, .hue, .saturation
+        ]
+        begin(.initial, initialReads.map(LampOperation.read), "Reading the light’s settings…")
     }
 
     private func probeCommands(for panel: LightPanel) -> [LightCommand] {
         switch panel {
-        case .white: return [.brightness, .temperature, .tint, .power, .mode]
-        case .color: return [.brightness, .hue, .saturation, .mode, .power]
-        case .rgb: return [.brightness, .rgb, .mode, .power]
+        case .white: return [.brightness, .temperature, .tint, .power, .deviceMode, .battery]
+        case .color: return [.brightness, .hue, .saturation, .deviceMode, .power]
+        case .rgb: return [.brightness, .rgb, .deviceMode, .power]
         case .effects: return [.brightness, .power]
         }
     }
@@ -282,27 +575,141 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func apply() {
         guard canApply, task == nil else { return }
+        liveSyncWork?.cancel()
         let color = LightRGB(red: Int(red.rounded()), green: Int(green.rounded()), blue: Int(blue.rounded()))
         let draft = LampDraft(brightness: intensity, temperature: kelvin, hue: hue, saturation: saturation, tint: tint, rgb: color)
         let plan = LampChange.settings(panel: panel, actual: actual, draft: draft)
-        guard !plan.operations.isEmpty else { status = "The controls already match the last reading."; return }
+        guard !plan.operations.isEmpty else { status = "Controls already match the fixture."; return }
         change = plan
-        begin(.settings, plan.operations, "Applying changes and checking the fixture’s reply…")
+        begin(.settings, plan.operations, "Applying settings to light…")
+    }
+
+    func setBrightnessImmediate(_ percent: Int) {
+        guard isConnected, hasReading, !isInStandby else { return }
+        if isEffectRunning {
+            if percent == 10 { endEffect(.dim); return }
+            return
+        }
+        guard task == nil else { return }
+        let clamped = min(100, max(0, percent))
+        let plan = LampChange.brightness(clamped, actual: actual)
+        guard !plan.operations.isEmpty else { return }
+        change = plan
+        begin(.dim, plan.operations, "Setting brightness to \(clamped)%…")
     }
 
     func dimToTen() {
-        guard isConnected, hasReading, powerEnabled != false else { return }
-        if isEffectRunning { endEffect(.dim); return }
-        guard task == nil else { return }
-        let plan = LampChange.brightness(10, actual: actual)
+        setBrightnessImmediate(10)
+    }
+
+    func applyPreset(_ preset: LightPreset) {
+        guard isConnected, hasReading, !isBusy, !isEffectRunning else { return }
+        liveSyncWork?.cancel()
+        standbyTriggeredBySleep = false
+
+        var ops: [LampOperation] = []
+        var needsWake = false
+        if isInStandby {
+            if powerEnabled == false {
+                ops.append(.write(.power, 1))
+                needsWake = true
+            }
+            isSoftwareStandby = false
+        }
+
+        let targetPanel = preset.payload.panel
+        suppressPanelRefresh = true
+        panel = targetPanel
+        suppressPanelRefresh = false
+
+        intensity = preset.payload.brightness
+        var draftTint = tint
+        var draftKelvin = kelvin
+        var draftHue = hue
+        var draftSat = saturation
+        var draftRGB = LightRGB(red: Int(red.rounded()), green: Int(green.rounded()), blue: Int(blue.rounded()))
+
+        switch preset.payload {
+        case .white(let k, let t, _):
+            kelvin = Double(k)
+            draftKelvin = Double(k)
+            if canTint {
+                tint = Double(t)
+                draftTint = Double(t)
+            }
+        case .rgb(let rgb, _):
+            guard canRGB else {
+                status = "RGB channels aren’t available on this fixture."
+                return
+            }
+            red = Double(rgb.red)
+            green = Double(rgb.green)
+            blue = Double(rgb.blue)
+            draftRGB = rgb
+        case .hsi(let h, let s, _):
+            guard canColor else {
+                status = "HSI controls aren’t available on this fixture."
+                return
+            }
+            hue = h
+            saturation = s
+            draftHue = h
+            draftSat = s
+        }
+
+        let draft = LampDraft(brightness: intensity, temperature: draftKelvin,
+                              hue: draftHue, saturation: draftSat, tint: draftTint, rgb: draftRGB)
+        let plan = LampChange.settings(panel: targetPanel, actual: actual, draft: draft)
+        ops.append(contentsOf: plan.operations)
+        if needsWake { ops.append(.read(.power)) }
+
+        guard !ops.isEmpty else {
+            status = "Preset “\(preset.name)” is already active."
+            return
+        }
         change = plan
-        begin(.dim, plan.operations, "Setting brightness to 10%…")
+        begin(.preset(preset.name), ops, "Applying “\(preset.name)”…")
+    }
+
+    func toggleStandby() {
+        if isInStandby {
+            wakeFromStandby()
+        } else {
+            enterStandby()
+        }
     }
 
     func togglePower() {
-        guard let current = powerEnabled, task == nil, !isEffectRunning else { return }
-        begin(.power(!current), [.write(.power, current ? 0 : 1), .read(.power)],
-              current ? "Putting the light in standby…" : "Waking the light…")
+        toggleStandby()
+    }
+
+    func enterStandby(reason: String = "Putting the light in standby…") {
+        guard isConnected, hasReading else { return }
+        liveSyncWork?.cancel()
+        if isEffectRunning {
+            endEffect(.standby)
+            return
+        }
+        guard task == nil else { return }
+        if powerEnabled != nil {
+            begin(.power(false), [.write(.power, 0), .read(.power)], reason)
+        } else {
+            // Software standby fallback for fixtures that do not report 0x1008.
+            let current = actual.brightness ?? intensity
+            if current > 0 { preStandbyBrightness = current }
+            begin(.softwareStandby(true), [.preciseBrightness(0), .read(.brightness)], reason)
+        }
+    }
+
+    func wakeFromStandby() {
+        guard isConnected, hasReading, task == nil, !isEffectRunning else { return }
+        standbyTriggeredBySleep = false
+        if powerEnabled != nil {
+            begin(.power(true), [.write(.power, 1), .read(.power)], "Waking the light…")
+        } else if isSoftwareStandby {
+            let restore = max(1, preStandbyBrightness ?? 50)
+            begin(.softwareStandby(false), [.preciseBrightness(restore), .read(.brightness)], "Waking the light…")
+        }
     }
 
     func startEffect() {
@@ -322,7 +729,23 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     private func restoreEffect() {
-        guard let action = effectExit, let baseline = effectBaseline else { return }
+        guard let action = effectExit else { return }
+        if action == .standby {
+            let baseline = effectBaseline
+            clearEffect()
+            if powerEnabled != nil {
+                var ops: [LampOperation] = []
+                if let baseline { ops.append(.preciseBrightness(baseline)) }
+                ops += [.write(.power, 0), .read(.power)]
+                begin(.power(false), ops, "Stopping effect and entering standby…")
+            } else {
+                if let baseline, baseline > 0 { preStandbyBrightness = baseline }
+                begin(.softwareStandby(true), [.preciseBrightness(0), .read(.brightness)],
+                      "Stopping effect and entering standby…")
+            }
+            return
+        }
+        guard let baseline = effectBaseline else { return }
         let desired = action == .dim ? 10.0 : baseline
         begin(.effectEnd(desired), [.preciseBrightness(desired), .read(.brightness)],
               action == .dim ? "Stopping the effect at 10%…" : "Restoring the starting brightness…")
@@ -394,7 +817,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         } else { data = nil }
         guard let data else { finish("The requested setting is outside the supported range."); return }
         let optional = task.probing && isOptional(operation.command)
-        armTimeout("The light did not confirm the request. Reconnect to read its current settings.", seconds: optional ? 1.8 : 4)
+        armTimeout("The light did not confirm the request. Reconnect to read its current settings.", seconds: optional ? 1.5 : 4)
         unsent = data
         writeNextChunk(to: peer, characteristic: writer)
     }
@@ -412,8 +835,10 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     private func isOptional(_ command: LightCommand) -> Bool {
         switch command {
-        case .temperature, .hue, .saturation, .rgb, .mode, .tint, .power: return true
-        default: return false
+        case .temperature, .hue, .saturation, .rgb, .mode, .deviceMode, .tint, .power, .battery, .firmware:
+            return true
+        default:
+            return false
         }
     }
 
@@ -423,9 +848,13 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         case .hue: actual.hue = nil
         case .rgb: actual.rgb = nil
         case .saturation: actual.saturation = nil
-        case .mode: actual.mode = nil
+        case .mode, .deviceMode:
+            actual.mode = nil
+            actual.modeUsesDeviceQuery = false
         case .tint: actual.tint = nil
         case .power: actual.power = nil
+        case .battery: actual.battery = nil
+        case .firmware: actual.firmware = nil
         default: break
         }
     }
@@ -475,6 +904,9 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         if case .read = operation {
             guard let reply, record(reply.value) else { return }
             delay = 0.025
+        } else if case .write(.power, _) = operation {
+            // Give firmware time to switch power/standby state before readback.
+            delay = 0.35
         }
         if case .mode(let mode, _) = operation { actual.lastRequestedMode = mode }
         timeout?.cancel()
@@ -493,13 +925,20 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
                 return false
             }
         case .deviceID(let id): target = id
+        case .firmware(let version): actual.firmware = version
+        case .battery(let source): actual.battery = source
         case .brightness(let value): actual.brightness = value
         case .temperature(let value): actual.temperature = value
         case .tint(let value): actual.tint = value
         case .hue(let value): actual.hue = value
         case .rgb(let value): actual.rgb = value
         case .saturation(let value): actual.saturation = value
-        case .mode(let value, _): actual.mode = value
+        case .mode(let value, _):
+            actual.mode = value
+            actual.modeUsesDeviceQuery = false
+        case .deviceMode(let value):
+            actual.mode = value
+            actual.modeUsesDeviceQuery = true
         case .power(let value): actual.power = value
         }
         return true
@@ -522,6 +961,24 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         canRGB = actual.rgb != nil
         canTint = actual.tint != nil
         powerEnabled = actual.power
+        activeMode = actual.mode ?? actual.lastRequestedMode
+        powerSource = actual.battery
+        firmwareVersion = actual.firmware
+    }
+
+    private func syncPanelToFixtureMode() {
+        guard let mode = actual.mode else { return }
+        let targetPanel: LightPanel
+        switch mode {
+        case .cct: targetPanel = .white
+        case .rgb: targetPanel = .rgb
+        case .hsi: targetPanel = .color
+        }
+        if panel != targetPanel && panel != .effects {
+            suppressPanelRefresh = true
+            panel = targetPanel
+            suppressPanelRefresh = false
+        }
     }
 
     private func completed(_ completedTask: TaskKind) {
@@ -530,20 +987,50 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         isBusy = false
         showReadings()
         switch completedTask {
-        case .initial, .refresh:
+        case .initial:
+            syncPanelToFixtureMode()
+            if isInStandby {
+                status = "Connected · Light is in standby."
+            } else {
+                status = "Connected · Settings synced."
+            }
+            resetAutoStandbyTimer()
+        case .refresh:
             if panel == .color && !canColor { status = "The light did not report hue and saturation." }
             else if panel == .rgb && !canRGB { status = "This firmware did not return compatible RGB channels. Try the HSI tab." }
-            else { status = "Current settings read from the light." }
+            else if isInStandby { status = "Light is in standby." }
+            else { status = "Settings synced from fixture." }
+            resetAutoStandbyTimer()
         case .settings, .dim:
             let confirmed = change?.matches(actual) == true
             let selectedMode = change?.operations.contains { if case .mode = $0 { return true }; return false } == true
             change = nil
-            if !confirmed { status = "The fixture reported different settings. Its readings are shown." }
-            else if selectedMode && actual.mode == nil { status = "Channel values confirmed. This fixture did not report its active mode." }
-            else { status = "Applied and confirmed by the light." }
+            if !confirmed { status = "Fixture reported different values. Current readings shown." }
+            else if selectedMode && actual.mode == nil { status = "Channel values confirmed. Active mode not reported." }
+            else { status = "Applied and confirmed." }
+            resetAutoStandbyTimer()
+        case .preset(let name):
+            let confirmed = change?.matches(actual) == true
+            change = nil
+            status = confirmed ? "Preset “\(name)” active." : "Applied “\(name)” — showing fixture readings."
+            resetAutoStandbyTimer()
         case .power(let expected):
-            status = actual.power == expected ? (expected ? "The light is awake." : "Standby confirmed.") : "The light reported a different power state."
-            if expected && actual.power == true { refreshPanel() }
+            if actual.power == expected {
+                status = expected ? "Light is awake." : "Standby active. Settings preserved."
+            } else {
+                status = "Fixture reported a different power state."
+            }
+            resetAutoStandbyTimer()
+            if quitHandler != nil {
+                finishQuitIfNeeded()
+            } else if expected && actual.power == true {
+                refreshPanel()
+            }
+        case .softwareStandby(let entering):
+            isSoftwareStandby = entering
+            status = entering ? "Standby active (dimmed to 0%)." : "Light is awake."
+            resetAutoStandbyTimer()
+            finishQuitIfNeeded()
         case .effectStart:
             guard let baseline = actual.brightness else { clearEffect(); finishQuitIfNeeded(); return }
             effectBaseline = baseline
@@ -561,7 +1048,8 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             let action = effectExit
             let confirmed = actual.brightness.map { abs($0 - expected) < 0.05 } ?? false
             clearEffect()
-            status = confirmed ? "Effect stopped at " + expected.formatted() + "%." : "Effect stopped. The light reported a different brightness."
+            status = confirmed ? "Effect stopped at " + expected.formatted() + "%." : "Effect stopped. Fixture reported a different brightness."
+            resetAutoStandbyTimer()
             if action == .disconnect { finish(status + " Disconnected.") }
             else { finishQuitIfNeeded() }
         }

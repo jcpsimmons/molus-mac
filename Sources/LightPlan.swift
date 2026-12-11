@@ -2,6 +2,24 @@ import Foundation
 
 enum LightPanel: String, CaseIterable {
     case white, color, rgb, effects
+
+    var title: String {
+        switch self {
+        case .white: return "White"
+        case .color: return "HSI"
+        case .rgb: return "RGB"
+        case .effects: return "Effects"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .white: return "sun.max"
+        case .color: return "paintpalette"
+        case .rgb: return "slider.horizontal.3"
+        case .effects: return "sparkles"
+        }
+    }
 }
 
 enum LampOperation: Equatable {
@@ -28,7 +46,10 @@ struct LampSnapshot {
     var saturation: Double?
     var tint: Int?
     var mode: LightMode?
+    var modeUsesDeviceQuery: Bool = false
     var power: Bool?
+    var battery: PowerSource?
+    var firmware: String?
     var rgb: LightRGB?
     // Session-local intent for fixtures that expose HSI values but omit the mode reply.
     var lastRequestedMode: LightMode?
@@ -82,7 +103,8 @@ struct LampChange {
                 return brightnessEdit(from: currentBrightness, to: draft.brightness)
             }
             var change = LampChange()
-            change.operations = [.rgb(chosen), .mode(.rgb, draft.brightness), .read(.rgb), .read(.brightness)]
+            change.operations = [.rgb(chosen), .mode(.rgb, draft.brightness), .preciseBrightness(draft.brightness),
+                                 .read(.rgb), .read(.brightness)]
             change.expected.rgb = chosen
             change.expected.brightness = draft.brightness
             change.verifyModeIfReadable(.rgb, actual: actual)
@@ -101,7 +123,8 @@ struct LampChange {
 
             var change = LampChange()
             change.operations = [.write(.saturation, desiredSaturation), .write(.hue, desiredHue),
-                                 .mode(.hsi, draft.brightness), .read(.saturation), .read(.hue), .read(.brightness)]
+                                 .mode(.hsi, draft.brightness), .preciseBrightness(draft.brightness),
+                                 .read(.saturation), .read(.hue), .read(.brightness)]
             change.expected.hue = Double(desiredHue)
             change.expected.saturation = Double(desiredSaturation)
             change.expected.brightness = draft.brightness
@@ -133,6 +156,7 @@ struct LampChange {
         }
         if needsMode {
             change.operations.append(.mode(.cct, draft.brightness))
+            change.operations.append(.preciseBrightness(draft.brightness))
             change.expected.brightness = draft.brightness
         } else if abs(currentBrightness - draft.brightness) > 0.001 {
             change.operations.append(.preciseBrightness(draft.brightness))
@@ -160,7 +184,7 @@ struct LampChange {
 
     private mutating func verifyModeIfReadable(_ mode: LightMode, actual: LampSnapshot) {
         guard actual.mode != nil else { return }
-        operations.append(.read(.mode))
+        operations.append(.read(actual.modeUsesDeviceQuery ? .deviceMode : .mode))
         expected.mode = mode
     }
 

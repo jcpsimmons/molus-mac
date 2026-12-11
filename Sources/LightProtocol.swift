@@ -6,12 +6,14 @@ import Foundation
 enum LightCommand: UInt16 {
     case brightness = 0x1001, temperature = 0x1002, rgb = 0x1003
     case hue = 0x1004, saturation = 0x1005, tint = 0x1006, power = 0x1008, mode = 0x100b
-    case info = 0x2003, deviceID = 0x2005
+    case battery = 0x1201, deviceMode = 0x1203
+    case info = 0x2003, deviceID = 0x2005, firmware = 0x8001
 
     // Functional reads reserve the same value field as their corresponding writes.
+    // Common per-device reads (0x12xx) carry only the 2-byte device ID with no rw byte.
     fileprivate var fieldSize: Int? {
         switch self {
-        case .info, .deviceID: return nil
+        case .info, .deviceID, .firmware, .battery, .deviceMode: return nil
         case .brightness, .hue, .saturation: return 4
         case .temperature: return 2
         case .rgb: return 6
@@ -19,15 +21,54 @@ enum LightCommand: UInt16 {
         case .mode: return 5
         }
     }
+
+    fileprivate var isDeviceCommonQuery: Bool {
+        switch self {
+        case .battery, .deviceMode: return true
+        default: return false
+        }
+    }
 }
 
-enum LightMode: UInt8 {
+enum LightMode: UInt8, Equatable {
     case cct = 1, rgb = 2, hsi = 3
+
+    var displayName: String {
+        switch self {
+        case .cct: return "White"
+        case .rgb: return "RGB"
+        case .hsi: return "HSI"
+        }
+    }
+}
+
+enum PowerSource: Equatable {
+    case externalPower
+    case battery(Int)
+
+    var label: String {
+        switch self {
+        case .externalPower: return "DC Power"
+        case .battery(let percent): return "\(percent)%"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .externalPower: return "bolt.fill"
+        case .battery(let percent):
+            if percent >= 85 { return "battery.100" }
+            if percent >= 60 { return "battery.75" }
+            if percent >= 35 { return "battery.50" }
+            if percent >= 15 { return "battery.25" }
+            return "battery.0"
+        }
+    }
 }
 
 // Three little-endian 16-bit fields with 8-bit channel values were documented on the
 // FIVERAY M20C. https://github.com/kochaika/m20c-ble-api#examples
-struct LightRGB: Equatable {
+struct LightRGB: Equatable, Codable {
     let red: Int
     let green: Int
     let blue: Int
@@ -35,11 +76,17 @@ struct LightRGB: Equatable {
     var isValid: Bool {
         (0...255).contains(red) && (0...255).contains(green) && (0...255).contains(blue)
     }
+
+    var hexString: String {
+        String(format: "#%02X%02X%02X", red, green, blue)
+    }
 }
 
 enum LightValue: Equatable {
-    case model(String), deviceID(UInt16), brightness(Double), temperature(Int)
-    case hue(Double), saturation(Double), tint(Int), mode(LightMode, Double), power(Bool)
+    case model(String), deviceID(UInt16), firmware(String)
+    case brightness(Double), temperature(Int)
+    case hue(Double), saturation(Double), tint(Int), mode(LightMode, Double), deviceMode(LightMode)
+    case power(Bool), battery(PowerSource)
     case rgb(LightRGB)
 }
 
@@ -61,6 +108,8 @@ enum LightProtocol {
         let payload: [UInt8]
         if let fieldSize = command.fieldSize {
             payload = littleEndianBytes(deviceID) + Array(repeating: 0, count: 1 + fieldSize)
+        } else if command.isDeviceCommonQuery {
+            payload = littleEndianBytes(deviceID)
         } else {
             payload = []
         }
@@ -175,6 +224,9 @@ struct LightReplyParser {
         if let fieldSize = command.fieldSize {
             guard size == 3 + fieldSize, buffer[payload + 2] == 0 else { return nil }
             target = word(at: payload)
+        } else if command.isDeviceCommonQuery {
+            guard size == 3 else { return nil }
+            target = word(at: payload)
         }
         switch command {
         case .info:
@@ -188,6 +240,23 @@ struct LightReplyParser {
         case .deviceID:
             guard size == 2 else { return nil }
             value = .deviceID(word(at: payload))
+        case .firmware:
+            let versionBytes = buffer[payload..<end].prefix(while: { $0 != 0 })
+            guard !versionBytes.isEmpty, versionBytes.allSatisfy({ (32...126).contains($0) }),
+                  let version = String(bytes: versionBytes, encoding: .ascii) else { return nil }
+            value = .firmware(version)
+        case .battery:
+            let raw = Int(buffer[payload + 2])
+            if raw == 101 {
+                value = .battery(.externalPower)
+            } else if (0...100).contains(raw) {
+                value = .battery(.battery(raw))
+            } else {
+                return nil
+            }
+        case .deviceMode:
+            guard let mode = LightMode(rawValue: buffer[payload + 2]) else { return nil }
+            value = .deviceMode(mode)
         case .brightness:
             guard let percent = float(at: payload + 3, within: LightProtocol.brightnessRange) else { return nil }
             value = .brightness(percent)

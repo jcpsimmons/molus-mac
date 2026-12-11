@@ -8,7 +8,7 @@ struct LightPlanTests {
         let blue = LampDraft(brightness: 10.25, temperature: 4400, hue: 240, saturation: 100, tint: 0)
         let change = LampChange.settings(panel: .color, actual: start, draft: blue)
         precondition(change.operations == [
-            .write(.saturation, 100), .write(.hue, 240), .mode(.hsi, 10.25),
+            .write(.saturation, 100), .write(.hue, 240), .mode(.hsi, 10.25), .preciseBrightness(10.25),
             .read(.saturation), .read(.hue), .read(.brightness), .read(.mode)
         ])
         var seen = start
@@ -23,7 +23,7 @@ struct LightPlanTests {
         let white = LampDraft(brightness: 10.25, temperature: 5600, hue: 240, saturation: 100, tint: -2)
         let back = LampChange.settings(panel: .white, actual: seen, draft: white)
         precondition(back.operations == [
-            .write(.temperature, 5600), .mode(.cct, 10.25), .write(.tint, -2),
+            .write(.temperature, 5600), .mode(.cct, 10.25), .preciseBrightness(10.25), .write(.tint, -2),
             .read(.temperature), .read(.brightness), .read(.tint), .read(.mode)
         ])
         var legacy = LampSnapshot(brightness: 10.25, temperature: 4400)
@@ -76,7 +76,7 @@ struct LightPlanTests {
         precondition(LampChange.settings(panel: .rgb, actual: native, draft: rgb).operations.isEmpty)
         native.rgb = LightRGB(red: 0, green: 0, blue: 255)
         let nativeChange = LampChange.settings(panel: .rgb, actual: native, draft: rgb)
-        precondition(nativeChange.operations == [.rgb(green), .mode(.rgb, 10.25),
+        precondition(nativeChange.operations == [.rgb(green), .mode(.rgb, 10.25), .preciseBrightness(10.25),
                                                 .read(.rgb), .read(.brightness), .read(.mode)])
         native.mode = .rgb
         precondition(!nativeChange.matches(native))
@@ -90,9 +90,16 @@ struct LightPlanTests {
         native.hue = nil
         native.saturation = nil
         let noModeRGB = LampChange.settings(panel: .rgb, actual: native, draft: rgb)
-        precondition(noModeRGB.operations == [.rgb(green), .mode(.rgb, 10.25), .read(.rgb), .read(.brightness)])
+        precondition(noModeRGB.operations == [.rgb(green), .mode(.rgb, 10.25), .preciseBrightness(10.25), .read(.rgb), .read(.brightness)])
         precondition(noModeRGB.matches(native))
         precondition(LampChange.settings(panel: .white, actual: native, draft: white).operations.contains(.mode(.cct, 10.25)))
+
+        // Fixtures reporting mode via 0x1203 (PLX110) verify via .deviceMode rather than 0x100B.
+        var plx = start
+        plx.modeUsesDeviceQuery = true
+        plx.rgb = LightRGB(red: 255, green: 0, blue: 0)
+        let plxRGB = LampChange.settings(panel: .rgb, actual: plx, draft: rgb)
+        precondition(plxRGB.operations.last == .read(.deviceMode))
         print("Light plan tests passed.")
     }
 }
