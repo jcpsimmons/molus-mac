@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CoreBluetooth
 import Foundation
+import os
 
 struct LightDevice: Identifiable, Equatable {
     let id: UUID
@@ -165,13 +166,14 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         }
     }
 
+    private static let log = Logger(subsystem: "io.github.jcpsimmons.molus-mac", category: "bluetooth")
     private static let service = CBUUID(string: "FEE9")
     private static let writeUUID = CBUUID(string: "D44BC439-ABFD-45A2-B575-925416129600")
     private static let notifyUUID = CBUUID(string: "D44BC439-ABFD-45A2-B575-925416129601")
     private static let meshServices = [CBUUID(string: "1827"), CBUUID(string: "1828")]
 
     private enum TaskKind {
-        case initial, refresh, settings, dim, preset(String)
+        case initial, refresh, keepalive, settings, dim, preset(String)
         case power(Bool), softwareStandby(Bool)
         case effectStart, effectFrame(EffectFrame), effectEnd(Double)
 
@@ -234,6 +236,18 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     private var pendingEffectStart: LightEffect?
     private var pendingPreset: LightPreset?
     private var pendingStandbyReason: String?
+    private var pendingWake = false
+    private var pendingBrightness: Int?
+    private var pendingRefresh = false
+    private var pendingWakeAfterReconnect = false
+    private var keepaliveTimer: Timer?
+    private var reconnectWork: DispatchWorkItem?
+    private var reconnectAttempt = 0
+    private var reconnectTargetID: UUID?
+    private var reconnectTargetName: String?
+    private var operationRetries = 0
+    private var consecutiveFailures = 0
+    private var activityToken: NSObjectProtocol?
     private var cancellables: Set<AnyCancellable> = []
 
     init(preferences: StandbyPreferences = StandbyPreferences(),
@@ -251,6 +265,9 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     deinit {
         autoStandbyTimer?.invalidate()
+        stopKeepaliveTimer()
+        reconnectWork?.cancel()
+        endConnectionActivity()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
     }
@@ -283,10 +300,22 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     @objc private func handleSystemWakeOrUnlock() {
-        guard preferences.standbyOnSleep, preferences.wakeOnUnlock, standbyTriggeredBySleep else { return }
-        standbyTriggeredBySleep = false
-        if isConnected && isInStandby {
+        if preferences.standbyOnSleep && preferences.wakeOnUnlock && standbyTriggeredBySleep && isConnected && isInStandby {
+            standbyTriggeredBySleep = false
             wakeFromStandby()
+            return
+        }
+        if !isConnected && !userDisconnected && preferences.autoConnect && central?.state == .poweredOn && peer == nil,
+           let lastID = preferences.lastDeviceID ?? selectedID {
+            if preferences.standbyOnSleep && preferences.wakeOnUnlock && standbyTriggeredBySleep {
+                pendingWakeAfterReconnect = true
+                standbyTriggeredBySleep = false
+            }
+            reconnectAttempt = 0
+            let name = devices.first(where: { $0.id == lastID })?.name ?? "light"
+            attemptReconnect(id: lastID, name: name)
+        } else {
+            standbyTriggeredBySleep = false
         }
     }
 
@@ -387,6 +416,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         default: reason = "Waiting for the Mac’s Bluetooth adapter…"
         }
         stopScan()
+        cancelReconnect()
         finish(reason)
         devices.removeAll()
         candidates.removeAll()
@@ -395,6 +425,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func scan() {
         guard let central, central.state == .poweredOn, peer == nil, !isScanning else { return }
+        cancelReconnect()
         userDisconnected = false
         selectedID = nil
         devices.removeAll()
@@ -467,6 +498,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     func connect() {
         guard let central, central.state == .poweredOn, peer == nil, let id = selectedID,
               let device = candidates[id] else { return }
+        cancelReconnect()
         userDisconnected = false
         stopScan()
         peer = device
@@ -479,6 +511,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func disconnect() {
         userDisconnected = true
+        cancelReconnect()
         if isEffectRunning { endEffect(.disconnect) }
         else { finish("Disconnected.") }
     }
@@ -541,6 +574,128 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         suppressPanelRefresh = false
     }
 
+    private func beginConnectionActivity() {
+        guard activityToken == nil else { return }
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Maintain Bluetooth connection to MOLUS light"
+        )
+    }
+
+    private func endConnectionActivity() {
+        guard let token = activityToken else { return }
+        ProcessInfo.processInfo.endActivity(token)
+        activityToken = nil
+    }
+
+    private func startKeepaliveTimer() {
+        stopKeepaliveTimer()
+        keepaliveTimer = Timer.scheduledTimer(withTimeInterval: ConnectionPolicy.keepaliveInterval, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard self.isConnected, self.hasReading, self.target != nil, self.task == nil,
+                  !self.isEffectRunning, !self.pendingAutoApply, self.autoApplyWork == nil else { return }
+            let cmd = ConnectionPolicy.keepaliveCommand(supportsBattery: self.actual.battery != nil)
+            self.begin(.keepalive, [.read(cmd)], self.status)
+        }
+    }
+
+    private func stopKeepaliveTimer() {
+        keepaliveTimer?.invalidate()
+        keepaliveTimer = nil
+    }
+
+    private func cancelReconnect() {
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        reconnectAttempt = 0
+        reconnectTargetID = nil
+        reconnectTargetName = nil
+        pendingWakeAfterReconnect = false
+    }
+
+    private func handleUnexpectedDisconnect(reason: String) {
+        let droppedPeer = peer
+        let droppedID = peer?.identifier ?? reconnectTargetID ?? selectedID
+        let droppedName = connectedDeviceName ?? reconnectTargetName ?? peer?.name ?? "light"
+        let canReconnect = !userDisconnected && preferences.autoConnect && central?.state == .poweredOn
+        Self.log.warning("Unexpected disconnect (\(reason, privacy: .public)); willReconnect=\(canReconnect)")
+        finish(reason)
+        if let droppedID {
+            if let droppedPeer { candidates[droppedID] = droppedPeer }
+            selectedID = droppedID
+        }
+        if canReconnect, let droppedID {
+            scheduleReconnect(for: droppedID, name: droppedName)
+        }
+    }
+
+    private func scheduleReconnect(for id: UUID, name: String) {
+        reconnectWork?.cancel()
+        guard let delay = ConnectionPolicy.reconnectDelay(forAttempt: reconnectAttempt) else {
+            cancelReconnect()
+            status = "The light disconnected. Turn it on and click Connect or Scan."
+            return
+        }
+        reconnectTargetID = id
+        reconnectTargetName = name
+        reconnectAttempt += 1
+        status = "Connection lost — reconnecting (\(reconnectAttempt)/\(ConnectionPolicy.reconnectDelays.count))…"
+        let work = DispatchWorkItem { [weak self] in
+            self?.attemptReconnect(id: id, name: name)
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func attemptReconnect(id: UUID, name: String) {
+        reconnectWork = nil
+        guard let central, central.state == .poweredOn, peer == nil, !userDisconnected, preferences.autoConnect else { return }
+        let device = central.retrieveConnectedPeripherals(withServices: [Self.service] + Self.meshServices).first(where: { $0.identifier == id })
+            ?? central.retrievePeripherals(withIdentifiers: [id]).first
+            ?? candidates[id]
+        guard let device else {
+            scan()
+            return
+        }
+        candidates[id] = device
+        selectedID = id
+        if !devices.contains(where: { $0.id == id }) {
+            devices.append(LightDevice(id: id, name: name))
+        }
+        stopScan()
+        peer = device
+        device.delegate = self
+        isBusy = true
+        status = "Reconnecting to \(name)…"
+        armTimeout("Reconnect timed out.", seconds: 10)
+        central.connect(device)
+    }
+
+    private func drainPendingUserActions() {
+        guard isConnected, hasReading, task == nil, !isEffectRunning else { return }
+        if let reason = pendingStandbyReason {
+            pendingStandbyReason = nil
+            enterStandby(reason: reason)
+        } else if pendingWake {
+            pendingWake = false
+            wakeFromStandby()
+        } else if let preset = pendingPreset {
+            pendingPreset = nil
+            applyPreset(preset)
+        } else if let effect = pendingEffectStart {
+            pendingEffectStart = nil
+            startEffect(effect)
+        } else if let percent = pendingBrightness {
+            pendingBrightness = nil
+            setBrightnessImmediate(percent)
+        } else if pendingAutoApply && autoApplyWork == nil {
+            flushAutoApplyIfReady()
+        } else if pendingRefresh {
+            pendingRefresh = false
+            refreshPanel()
+        }
+    }
+
     private func finish(_ message: String) {
         timeout?.cancel()
         timeout = nil
@@ -552,6 +707,13 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         pendingEffectStart = nil
         pendingPreset = nil
         pendingStandbyReason = nil
+        pendingWake = false
+        pendingBrightness = nil
+        pendingRefresh = false
+        operationRetries = 0
+        consecutiveFailures = 0
+        stopKeepaliveTimer()
+        endConnectionActivity()
         autoStandbyTimer?.invalidate()
         autoStandbyTimer = nil
         autoStandbyDeadline = nil
@@ -597,6 +759,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard peer === peripheral else { return }
         preferences.lastDeviceID = peripheral.identifier
+        beginConnectionActivity()
         isConnected = true
         status = "Checking the light’s Bluetooth service…"
         armTimeout("The light did not finish Bluetooth discovery.")
@@ -605,12 +768,22 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard peer === peripheral else { return }
-        finish(error?.localizedDescription ?? "Could not connect. Scan and try again.")
+        Self.log.warning("Failed to connect: \(error?.localizedDescription ?? "none", privacy: .public)")
+        if reconnectTargetID != nil && !userDisconnected && preferences.autoConnect {
+            handleUnexpectedDisconnect(reason: error?.localizedDescription ?? "Reconnect failed.")
+        } else {
+            finish(error?.localizedDescription ?? "Could not connect. Scan and try again.")
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peer === peripheral, peripheral.state == .disconnected else { return }
-        finish(isEffectRunning ? "Connection lost. Reconnect to check the fixture’s brightness." : "The light disconnected. Reconnect to read its current settings.")
+        Self.log.warning("Peripheral disconnected: \(error?.localizedDescription ?? "none", privacy: .public)")
+        if !userDisconnected && preferences.autoConnect && central.state == .poweredOn {
+            handleUnexpectedDisconnect(reason: isEffectRunning ? "Connection lost — reconnecting…" : "The light disconnected — reconnecting…")
+        } else {
+            finish(isEffectRunning ? "Connection lost. Reconnect to check the fixture’s brightness." : "The light disconnected. Reconnect to read its current settings.")
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -657,7 +830,12 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     func refreshPanel() {
-        guard isConnected, target != nil, task == nil, !isEffectRunning else { return }
+        guard isConnected, target != nil, !isEffectRunning else { return }
+        if case .keepalive = task {
+            pendingRefresh = true
+            return
+        }
+        guard task == nil else { return }
         begin(.refresh, probeCommands(for: panel).map(LampOperation.read), "Reading current settings…")
     }
 
@@ -680,8 +858,12 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             if percent == 10 { endEffect(.dim); return }
             return
         }
-        guard task == nil else { return }
         let clamped = min(100, max(0, percent))
+        if case .keepalive = task {
+            pendingBrightness = clamped
+            return
+        }
+        guard task == nil else { return }
         let plan = LampChange.brightness(clamped, actual: actual)
         guard !plan.operations.isEmpty else { return }
         change = plan
@@ -811,7 +993,12 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     func wakeFromStandby() {
-        guard isConnected, hasReading, task == nil, !isEffectRunning else { return }
+        guard isConnected, hasReading, !isEffectRunning else { return }
+        if case .keepalive = task {
+            pendingWake = true
+            return
+        }
+        guard task == nil else { return }
         standbyTriggeredBySleep = false
         if powerEnabled != nil {
             begin(.power(true), [.write(.power, 1), .read(.power)], "Waking the light…")
@@ -997,18 +1184,23 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         task = kind
         queue = operations
         switch kind {
+        case .keepalive:
+            isBusy = false
+            isSyncing = false
         case .effectFrame:
             isBusy = false
             isSyncing = false
+            status = message
         case .settings:
             // Keep sliders live and responsive while debounced settings write in the background.
             isBusy = false
             isSyncing = true
+            status = message
         default:
             isBusy = true
             isSyncing = false
+            status = message
         }
-        status = message
         next()
     }
 
@@ -1016,9 +1208,14 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         timeout?.cancel()
         guard let task else { return }
         guard !queue.isEmpty else { completed(task); return }
-        guard let peer, let writer else { finish("Connection lost."); return }
+        operationRetries = 0
         let operation = queue.removeFirst()
         active = operation
+        sendOperation(operation, for: task)
+    }
+
+    private func sendOperation(_ operation: LampOperation, for task: TaskKind) {
+        guard let peer, let writer else { finish("Connection lost."); return }
         sequence &+= 1
         ack = false
         reply = nil
@@ -1039,8 +1236,15 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             }
         } else { data = nil }
         guard let data else { finish("The requested setting is outside the supported range."); return }
-        let optional = task.probing && isOptional(operation.command)
-        armTimeout("The light did not confirm the request. Reconnect to read its current settings.", seconds: optional ? 1.5 : 4)
+        let timeoutSeconds: Double
+        if case .keepalive = task {
+            timeoutSeconds = ConnectionPolicy.keepaliveTimeout
+        } else if task.probing && isOptional(operation.command) {
+            timeoutSeconds = 1.5
+        } else {
+            timeoutSeconds = 4.0
+        }
+        armTimeout("The light did not confirm the request. Reconnect to read its current settings.", seconds: timeoutSeconds)
         unsent = data
         writeNextChunk(to: peer, characteristic: writer)
     }
@@ -1086,12 +1290,71 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         timeout?.cancel()
         let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if self.task?.probing == true, self.ack, case .read(let command) = self.active, self.isOptional(command) {
-                self.forget(command)
+            guard let currentTask = self.task else {
+                Self.log.warning("Connection/discovery timeout: \(message, privacy: .public)")
+                if !self.userDisconnected && self.preferences.autoConnect && (self.reconnectTargetID != nil || self.peer != nil) {
+                    self.handleUnexpectedDisconnect(reason: message)
+                } else {
+                    self.finish(message)
+                }
+                return
+            }
+            guard let activeOp = self.active else { return }
+            let isOptionalRead: Bool
+            if currentTask.probing, self.ack, case .read(let command) = activeOp, self.isOptional(command) {
+                isOptionalRead = true
+            } else {
+                isOptionalRead = false
+            }
+            let isKeepalive: Bool
+            if case .keepalive = currentTask { isKeepalive = true } else { isKeepalive = false }
+            let isInitial: Bool
+            if case .initial = currentTask { isInitial = true } else { isInitial = false }
+
+            switch ConnectionPolicy.timeoutAction(
+                isProbingOptionalRead: isOptionalRead,
+                isKeepalive: isKeepalive,
+                isInitial: isInitial,
+                retryCount: self.operationRetries,
+                consecutiveFailures: self.consecutiveFailures
+            ) {
+            case .skipOptionalRead:
+                if case .read(let command) = activeOp { self.forget(command) }
                 self.active = nil
                 self.next()
-            } else {
-                self.finish(message)
+            case .retryOperation:
+                self.operationRetries += 1
+                Self.log.warning("Retrying timed-out operation \(String(describing: activeOp.command), privacy: .public) (attempt \(self.operationRetries))")
+                self.sendOperation(activeOp, for: currentTask)
+            case .abandonKeepalive:
+                self.consecutiveFailures += 1
+                Self.log.warning("Keepalive missed (\(self.consecutiveFailures)/\(ConnectionPolicy.maxConsecutiveFailures))")
+                self.active = nil
+                self.task = nil
+                self.queue = []
+                self.unsent = Data()
+                self.drainPendingUserActions()
+            case .abandonTask:
+                self.consecutiveFailures += 1
+                Self.log.warning("Task timed out (\(self.consecutiveFailures)/\(ConnectionPolicy.maxConsecutiveFailures)): \(message, privacy: .public)")
+                let wasEffectFrame: Bool
+                if case .effectFrame = currentTask { wasEffectFrame = true } else { wasEffectFrame = false }
+                self.active = nil
+                self.task = nil
+                self.queue = []
+                self.change = nil
+                self.unsent = Data()
+                self.isBusy = false
+                self.isSyncing = false
+                if wasEffectFrame && self.isEffectRunning {
+                    self.scheduleEffectFrame()
+                } else {
+                    self.status = "Light didn’t reply — still connected."
+                    self.finishQuitIfNeeded()
+                    self.drainPendingUserActions()
+                }
+            case .disconnectAndReconnect:
+                self.handleUnexpectedDisconnect(reason: message)
             }
         }
         timeout = timer
@@ -1134,6 +1397,8 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
             // Give firmware time to switch power/standby state before readback.
             delay = 0.35
         }
+        consecutiveFailures = 0
+        operationRetries = 0
         if case .mode(let mode, _) = operation { actual.lastRequestedMode = mode }
         timeout?.cancel()
         active = nil
@@ -1147,6 +1412,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         case .model(let name):
             let id = name.uppercased().filter { $0.isLetter || $0.isNumber }
             guard ["PLX110", "X100RGB", "MOLUSX100RGB", "ZHIYUNMOLUSX100RGB"].contains(id) else {
+                cancelReconnect()
                 finish("The selected light reports model “" + name + "”. This app requires an X100 RGB (PLX110).")
                 return false
             }
@@ -1213,7 +1479,9 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         isBusy = false
         isSyncing = false
         let userStillEditing = pendingAutoApply || autoApplyWork != nil
-        if case .settings = completedTask, userStillEditing {
+        if case .keepalive = completedTask {
+            if let battery = actual.battery { powerSource = battery }
+        } else if case .settings = completedTask, userStillEditing {
             // Avoid snapping sliders backward while the user is still dragging.
             powerEnabled = actual.power
             activeMode = actual.mode ?? actual.lastRequestedMode
@@ -1222,6 +1490,9 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         }
         switch completedTask {
         case .initial:
+            let shouldWakeAfterReconnect = pendingWakeAfterReconnect
+            cancelReconnect()
+            consecutiveFailures = 0
             syncPanelToFixtureMode()
             if isInStandby {
                 status = "Connected · Light is in standby."
@@ -1229,6 +1500,13 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
                 status = "Connected · Settings synced."
             }
             resetAutoStandbyTimer()
+            startKeepaliveTimer()
+            if shouldWakeAfterReconnect && isInStandby {
+                wakeFromStandby()
+            }
+        case .keepalive:
+            consecutiveFailures = 0
+            drainPendingUserActions()
         case .refresh:
             if panel == .color && !canColor { status = "The light did not report hue and saturation." }
             else if panel == .rgb && !canRGB { status = "This firmware did not return compatible RGB channels. Try the HSI tab." }
