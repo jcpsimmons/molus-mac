@@ -410,7 +410,7 @@ final class BluetoothLight: NSObject, ObservableObject, CBCentralManagerDelegate
         }
         let reason: String
         switch central.state {
-        case .unauthorized: reason = "Allow MOLUS Remote in System Settings › Privacy & Security › Bluetooth."
+        case .unauthorized: reason = "Allow Studio Lights in System Settings › Privacy & Security › Bluetooth."
         case .poweredOff: reason = "Turn on Bluetooth in System Settings, then scan again."
         case .unsupported: reason = "This Mac does not report Bluetooth Low Energy support."
         default: reason = "Waiting for the Mac’s Bluetooth adapter…"

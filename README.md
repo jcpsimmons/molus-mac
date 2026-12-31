@@ -1,6 +1,6 @@
-# MOLUS Remote
+# Studio Lights
 
-A native macOS Bluetooth studio controller for the ZHIYUN MOLUS X100 RGB (PLX110). Control white temperature, tint, HSI, RGB hex color, presets, brightness effects, and hardware standby from a dedicated studio window or the macOS menu bar.
+A native macOS controller for Elgato Key Lights over Wi-Fi and the ZHIYUN MOLUS X100 RGB (PLX110) over Bluetooth. Control white temperature, tint, HSI, RGB hex color, presets, brightness effects, and hardware standby from a dedicated studio window or the macOS menu bar.
 
 ## Build and connect
 
@@ -8,16 +8,24 @@ Requires macOS 13 or later and Apple’s Xcode Command Line Tools. From the chec
 
 ```sh
 bash build.sh
-open "build/MOLUS Remote.app"
+open "build/Studio Lights.app"
 ```
 
+### Elgato panels
+
+Allow Local Network access when prompted. Select **Elgato** to control each panel by its Bonjour name. Panels must already be joined to the same network as the Mac. Discovery continues while the app runs. If a panel is missing, check its power and network, then select **Rescan**.
+
+Use **Low Fill** to turn on one panel at 10% and 5600 K. The individual brightness and temperature sliders leave power unchanged. Each panel also has a power toggle and Low Fill shortcut in the menu bar. MOLUS standby settings only affect the Bluetooth light.
+
+### MOLUS
+
 1. Power on the light near the Mac and close any other active controller (such as ZY Vega).
-2. Open MOLUS Remote and allow Bluetooth access when macOS asks.
-3. On subsequent launches, MOLUS Remote automatically reconnects to your last light (configurable in Standby & Power Options).
+2. Open Studio Lights and allow Bluetooth access when macOS asks.
+3. On subsequent launches, Studio Lights automatically reconnects to your last light (configurable in Standby & Power Options).
 
 The build script creates a locally signed app bundle (including the custom app icon) for the current Mac’s architecture.
 
-## Controls
+## MOLUS controls
 
 | Control | What it does |
 | --- | --- |

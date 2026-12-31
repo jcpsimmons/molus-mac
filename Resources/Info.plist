@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>MOLUS Remote</string>
+	<string>Studio Lights</string>
 	<key>CFBundleExecutable</key>
 	<string>MolusRemote</string>
 	<key>CFBundleIconFile</key>
@@ -15,18 +15,29 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>MOLUS Remote</string>
+	<string>Studio Lights</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.2</string>
+	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>7</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>MOLUS Remote uses Bluetooth to find and control the studio light you select.</string>
+	<string>Studio Lights uses Bluetooth to find and control the studio light you select.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_elg._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Studio Lights finds and controls Elgato Key Lights on your Wi-Fi network.</string>
 </dict>
 </plist>

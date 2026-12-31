@@ -14,3 +14,4 @@ check plan-tests Sources/LightProtocol.swift Sources/LightPlan.swift Tests/Light
 check effect-tests Sources/LightProtocol.swift Sources/LightEffects.swift Tests/EffectTests.swift
 check preset-tests Sources/LightProtocol.swift Sources/LightPlan.swift Sources/LightPresets.swift Sources/StandbyPreferences.swift Tests/PresetTests.swift
 check connection-policy-tests Sources/LightProtocol.swift Sources/ConnectionPolicy.swift Tests/ConnectionPolicyTests.swift
+check key-light-api-tests Sources/KeyLightAPI.swift Sources/KeyLightDiscovery.swift Sources/KeyLightStore.swift Tests/KeyLightAPITests.swift

@@ -32,6 +32,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
 private struct MenuBarContent: View {
     @ObservedObject var light: BluetoothLight
+    @ObservedObject var panels: KeyLightStore
     @ObservedObject var presets: PresetStore
     @Environment(\.openWindow) private var openWindow
 
@@ -103,12 +104,21 @@ private struct MenuBarContent: View {
 
             Divider()
 
+            ForEach(panels.sorted) { panel in
+                if let state = panel.state {
+                    Menu(panel.id + (state.on ? " · \(state.brightness)%" : " · Off")) {
+                        Button(state.on ? "Turn Off" : "Turn On") { panels.set(panel.id, on: !state.on) }
+                        Button("Low Fill · 10% · 5600 K") { panels.set(panel.id, on: true, brightness: 10, kelvin: 5600) }
+                    }
+                }
+            }
+
             Button("Open Studio Window") {
                 openWindow(id: "remote")
                 NSApp.activate(ignoringOtherApps: true)
             }
 
-            Button("Quit MOLUS Remote") {
+            Button("Quit Studio Lights") {
                 NSApp.terminate(nil)
             }
             .keyboardShortcut("q")
@@ -119,13 +129,30 @@ private struct MenuBarContent: View {
 @main
 struct MolusApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var panels = KeyLightStore()
+    @AppStorage("studio.elgato") private var showPanels = false
     @StateObject private var light = BluetoothLight()
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        Window("MOLUS Remote", id: "remote") {
-            StudioView(light: light)
+        Window("Studio Lights", id: "remote") {
+            VStack(spacing: 0) {
+                Picker("Lights", selection: $showPanels) {
+                    Text("MOLUS").tag(false)
+                    Text("Elgato").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 250).padding(.vertical, 10)
+                if showPanels {
+                    KeyLightView(store: panels)
+                } else {
+                    StudioView(light: light)
+                }
+            }
+            .frame(minWidth: 460, minHeight: 365)
+            .background(StudioTheme.windowTop)
+            .preferredColorScheme(.dark)
                 .onAppear {
+                    panels.start()
                     delegate.light = light
                     delegate.reopenMainWindow = {
                         openWindow(id: "remote")
@@ -133,10 +160,10 @@ struct MolusApp: App {
                     }
                 }
         }
-        .defaultSize(width: 620, height: 620)
+        .defaultSize(width: 620, height: 665)
         .windowResizability(.contentMinSize)
         .commands {
-            CommandMenu("Light") {
+            CommandMenu("MOLUS") {
                 Button(light.isInStandby ? "Wake Light" : "Put in Standby") {
                     light.toggleStandby()
                 }
@@ -194,14 +221,15 @@ struct MolusApp: App {
         }
 
         MenuBarExtra {
-            MenuBarContent(light: light, presets: light.presets)
+            MenuBarContent(light: light, panels: panels, presets: light.presets)
         } label: {
             Image(systemName: menuBarIcon)
-                .accessibilityLabel("MOLUS Remote")
+                .accessibilityLabel("Studio Lights")
         }
     }
 
     private var menuBarIcon: String {
+        if panels.sorted.contains(where: { $0.state?.on == true }) { return "lightbulb.fill" }
         guard light.isConnected else { return "lightbulb.slash" }
         return light.isInStandby ? "moon.zzz.fill" : "lightbulb.fill"
     }

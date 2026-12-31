@@ -32,8 +32,7 @@ private final class PanelMock: URLProtocol {
                 precondition(object["numberOfLights"] as? Int == 1)
                 let changes = object["lights"] as! [[String: Int]]
                 precondition(changes.count == 1)
-                // Tests below always change one control per request.
-                precondition(changes[0].count == 1)
+                precondition(!changes[0].isEmpty)
                 values.merge(changes[0]) { _, new in new }
                 Self.states[host] = values
             } else {
@@ -58,7 +57,7 @@ private final class PanelMock: URLProtocol {
 
 @main
 struct KeyLightAPITests {
-    static func main() async throws {
+    @MainActor static func main() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PanelMock.self]
         let session = URLSession(configuration: config)
@@ -87,6 +86,25 @@ struct KeyLightAPITests {
                 precondition(error.code == code)
             }
         }
-        print("Key Light API tests passed")
+        let store = KeyLightStore(session: session)
+        store.found("Fill", at: fill.baseURL)
+        store.found("Wall", at: wall.baseURL)
+        for _ in 0..<100 {
+            if store.sorted.compactMap({ $0.state }).count == 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        precondition(store.sorted.compactMap { $0.state }.count == 2)
+        store.set("Fill", on: true, brightness: 10, kelvin: 5600)
+        for level in 1...20 { store.set("Wall", brightness: level) }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let a = try await fill.read(), b = try await wall.read()
+        precondition(a == KeyLightState(on: true, brightness: 10, kelvin: 5600))
+        precondition(b == KeyLightState(on: true, brightness: 20, kelvin: 2900))
+        store.set("Wall", on: false)
+        store.lost("Wall")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let untouched = try await wall.read()
+        precondition(store.sorted.map { $0.id } == ["Fill"] && untouched == b)
+        print("Key Light API and independent panel controls passed")
     }
 }

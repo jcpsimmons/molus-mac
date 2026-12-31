@@ -7,7 +7,7 @@ mkdir -p "$build_dir"
 stage=$(mktemp -d "$build_dir/.package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-name='MOLUS Remote.app'
+name='Studio Lights.app'
 app="$stage/$name"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Resources/Info.plist "$app/Contents/Info.plist"
